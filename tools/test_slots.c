@@ -126,7 +126,7 @@ int main(void)
     ARM("the image dump writes every image with its memory, shape and lifetime", n == 3 && strstr(first, "image 0xa0 view 0xa1 mem 0xaa off 4096 size 1048576 512x512 fmt 37 storage placed seq 100 died 150"));
     { FILE *mf = tmpfile(); const uint32_t mn = nvmtl_mm_dump(&mm, mf); rewind(mf); char l1[256] = ""; fgets(l1, sizeof l1, mf); fclose(mf);
       ARM("the memory dump writes one line per memory in the resolver's format", mn == 3 && strstr(l1, "memory nvmtl_vk_heap_create_body mem 0xaa base 0x2ef000000 size 67108864 type 0 seq 90 died 777")); }
-    fclose(fp); free(sl.s); free(im.e); free(vw.e); free(mm.e);
+    fclose(fp); free(sl.s); free(im.e); free(vw.e); free(mm.by_mem); free(mm.e);
     printf("test_slots: %d failed\n", fails);
     return fails ? 1 : 0;
 }
