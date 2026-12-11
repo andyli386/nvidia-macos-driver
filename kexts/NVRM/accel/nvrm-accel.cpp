@@ -1479,7 +1479,8 @@ bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
 static void nvAccelSurfScanoutSync(IOSurface *s);
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
-static bool nvSurfWaitReady(unsigned int id);
+enum NvSurfWaitPath { kSwCopied, kSwPageoffUnlocked, kSwPageoffLocked, kSwAsync, kSwSync, kSwHybridDma, kSwHybridImport, kSwCount };
+static bool nvSurfWaitReady(unsigned int id, NvSurfWaitPath path);
 static bool nvAccelHybridImport(IOService *fb, unsigned head, IOSurface *s, NVVidMemory *vram);
 static bool nvAccelHybridDma(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s);
 static bool nvAccelHybridOwned(IOService *fb, unsigned head, const volatile unsigned int *src, unsigned w, unsigned h, unsigned pitch, bool from10, unsigned dpitch);
@@ -1544,7 +1545,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         // stale, one-colour buffer on the panel every other frame: full-screen flicker, 5 of 40 flicker recordings
         // (1.13-1.14.1), nvaccel_iop_blank about half of every copied frame, never on machines whose frames all flip.
         // Such a frame now keeps the previous picture on the panel instead.
-        nvSurfWaitReady(s->getSurfaceID());   // a copied frame is read here, so its GPU work must be done first
+        nvSurfWaitReady(s->getSurfaceID(), kSwCopied);   // a copied frame is read here, so its GPU work must be done first
         if (!nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
         const unsigned fmt = s->getPixelFormat();
         from10 = (fmt == NV_IOP_FMT_L10R);   // nv_iop_pixel.h: narrowed to the 8-bit scanout (or swapped into a 30-bit one) while copying
@@ -1759,6 +1760,10 @@ static int    gIopAsync = 1;
 static int gSurfGpuOn = 1;
 static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts;
 static int gSurfWaitMaxUs;
+// Local diagnostics: default off. Only collect existing waits after releasing the pending lock.
+static int gSurfWaitDiag;
+struct NvSurfWaitStats { SInt64 waits, timeouts, pre_sleep_timeouts, us, over_8ms, over_16ms; };
+static NvSurfWaitStats gSurfWaitStats[kSwCount];
 static const unsigned kSurfGpuWaitMs = 100;   // a GPU that has not finished a composite in 100 ms is hung; flip anyway
 struct NVSurfPending { unsigned int id; unsigned int seq; };
 static NVSurfPending gSurfPend[32];
@@ -1790,7 +1795,7 @@ static void nvSurfMark(unsigned int id, bool pending)
     IOLockUnlock(l);
     OSAddAtomic64(1, &gCntSurfMarks);
 }
-static bool nvSurfWaitReady(unsigned int id)
+static bool nvSurfWaitReady(unsigned int id, NvSurfWaitPath path)
 {
     IOLock *l = gSurfPendLock;
     if (!l || !id || !gSurfGpuOn) return true;   // switched off: marks left from before never hold a swap
@@ -1811,6 +1816,16 @@ static bool nvSurfWaitReady(unsigned int id)
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
         if ((int)(ns / 1000) > gSurfWaitMaxUs) gSurfWaitMaxUs = (int)(ns / 1000);
         OSAddAtomic64(1, ready ? &gCntSurfWaits : &gCntSurfTimeouts);
+    }
+    if (gSurfWaitDiag && (waited || !ready)) {
+        uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+        NvSurfWaitStats &stats = gSurfWaitStats[path];
+        if (waited) OSAddAtomic64(1, &stats.waits);
+        if (!ready) OSAddAtomic64(1, &stats.timeouts);
+        if (!waited && !ready) OSAddAtomic64(1, &stats.pre_sleep_timeouts);
+        OSAddAtomic64((SInt64)(ns / 1000), &stats.us);
+        if (ns >= 8000000ull) OSAddAtomic64(1, &stats.over_8ms);
+        if (ns >= 16000000ull) OSAddAtomic64(1, &stats.over_16ms);
     }
     return ready;
 }
@@ -1843,6 +1858,49 @@ NVACCEL_CNT(nvaccel_surface_gpu_marks,    gCntSurfMarks,    "pending/ready marks
 NVACCEL_CNT(nvaccel_surface_gpu_waits,    gCntSurfWaits,    "swaps that waited here for their composite to finish");
 NVACCEL_CNT(nvaccel_surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composite did not finish within 100 ms");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfWaitMaxUs, 0, "longest swap wait for a composite, us");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_swdiag_on, CTLFLAG_RW | CTLFLAG_LOCKED, &gSurfWaitDiag, 0, "local path-specific surface wait diagnostics");
+NVACCEL_CNT(nvaccel_swdiag_copied_present_waits, gSurfWaitStats[kSwCopied].waits, "local copied_present waits");
+NVACCEL_CNT(nvaccel_swdiag_copied_present_timeouts, gSurfWaitStats[kSwCopied].timeouts, "local copied_present timeouts");
+NVACCEL_CNT(nvaccel_swdiag_copied_present_pre_sleep_timeouts, gSurfWaitStats[kSwCopied].pre_sleep_timeouts, "local copied_present pre_sleep_timeouts");
+NVACCEL_CNT(nvaccel_swdiag_copied_present_us, gSurfWaitStats[kSwCopied].us, "local copied_present us");
+NVACCEL_CNT(nvaccel_swdiag_copied_present_over_8ms, gSurfWaitStats[kSwCopied].over_8ms, "local copied_present over_8ms");
+NVACCEL_CNT(nvaccel_swdiag_copied_present_over_16ms, gSurfWaitStats[kSwCopied].over_16ms, "local copied_present over_16ms");
+NVACCEL_CNT(nvaccel_swdiag_pageoff_unlocked_waits, gSurfWaitStats[kSwPageoffUnlocked].waits, "local pageoff_unlocked waits");
+NVACCEL_CNT(nvaccel_swdiag_pageoff_unlocked_timeouts, gSurfWaitStats[kSwPageoffUnlocked].timeouts, "local pageoff_unlocked timeouts");
+NVACCEL_CNT(nvaccel_swdiag_pageoff_unlocked_pre_sleep_timeouts, gSurfWaitStats[kSwPageoffUnlocked].pre_sleep_timeouts, "local pageoff_unlocked pre_sleep_timeouts");
+NVACCEL_CNT(nvaccel_swdiag_pageoff_unlocked_us, gSurfWaitStats[kSwPageoffUnlocked].us, "local pageoff_unlocked us");
+NVACCEL_CNT(nvaccel_swdiag_pageoff_unlocked_over_8ms, gSurfWaitStats[kSwPageoffUnlocked].over_8ms, "local pageoff_unlocked over_8ms");
+NVACCEL_CNT(nvaccel_swdiag_pageoff_unlocked_over_16ms, gSurfWaitStats[kSwPageoffUnlocked].over_16ms, "local pageoff_unlocked over_16ms");
+NVACCEL_CNT(nvaccel_swdiag_pageoff_locked_waits, gSurfWaitStats[kSwPageoffLocked].waits, "local pageoff_locked waits");
+NVACCEL_CNT(nvaccel_swdiag_pageoff_locked_timeouts, gSurfWaitStats[kSwPageoffLocked].timeouts, "local pageoff_locked timeouts");
+NVACCEL_CNT(nvaccel_swdiag_pageoff_locked_pre_sleep_timeouts, gSurfWaitStats[kSwPageoffLocked].pre_sleep_timeouts, "local pageoff_locked pre_sleep_timeouts");
+NVACCEL_CNT(nvaccel_swdiag_pageoff_locked_us, gSurfWaitStats[kSwPageoffLocked].us, "local pageoff_locked us");
+NVACCEL_CNT(nvaccel_swdiag_pageoff_locked_over_8ms, gSurfWaitStats[kSwPageoffLocked].over_8ms, "local pageoff_locked over_8ms");
+NVACCEL_CNT(nvaccel_swdiag_pageoff_locked_over_16ms, gSurfWaitStats[kSwPageoffLocked].over_16ms, "local pageoff_locked over_16ms");
+NVACCEL_CNT(nvaccel_swdiag_async_present_waits, gSurfWaitStats[kSwAsync].waits, "local async_present waits");
+NVACCEL_CNT(nvaccel_swdiag_async_present_timeouts, gSurfWaitStats[kSwAsync].timeouts, "local async_present timeouts");
+NVACCEL_CNT(nvaccel_swdiag_async_present_pre_sleep_timeouts, gSurfWaitStats[kSwAsync].pre_sleep_timeouts, "local async_present pre_sleep_timeouts");
+NVACCEL_CNT(nvaccel_swdiag_async_present_us, gSurfWaitStats[kSwAsync].us, "local async_present us");
+NVACCEL_CNT(nvaccel_swdiag_async_present_over_8ms, gSurfWaitStats[kSwAsync].over_8ms, "local async_present over_8ms");
+NVACCEL_CNT(nvaccel_swdiag_async_present_over_16ms, gSurfWaitStats[kSwAsync].over_16ms, "local async_present over_16ms");
+NVACCEL_CNT(nvaccel_swdiag_sync_present_waits, gSurfWaitStats[kSwSync].waits, "local sync_present waits");
+NVACCEL_CNT(nvaccel_swdiag_sync_present_timeouts, gSurfWaitStats[kSwSync].timeouts, "local sync_present timeouts");
+NVACCEL_CNT(nvaccel_swdiag_sync_present_pre_sleep_timeouts, gSurfWaitStats[kSwSync].pre_sleep_timeouts, "local sync_present pre_sleep_timeouts");
+NVACCEL_CNT(nvaccel_swdiag_sync_present_us, gSurfWaitStats[kSwSync].us, "local sync_present us");
+NVACCEL_CNT(nvaccel_swdiag_sync_present_over_8ms, gSurfWaitStats[kSwSync].over_8ms, "local sync_present over_8ms");
+NVACCEL_CNT(nvaccel_swdiag_sync_present_over_16ms, gSurfWaitStats[kSwSync].over_16ms, "local sync_present over_16ms");
+NVACCEL_CNT(nvaccel_swdiag_hybrid_dma_waits, gSurfWaitStats[kSwHybridDma].waits, "local hybrid_dma waits");
+NVACCEL_CNT(nvaccel_swdiag_hybrid_dma_timeouts, gSurfWaitStats[kSwHybridDma].timeouts, "local hybrid_dma timeouts");
+NVACCEL_CNT(nvaccel_swdiag_hybrid_dma_pre_sleep_timeouts, gSurfWaitStats[kSwHybridDma].pre_sleep_timeouts, "local hybrid_dma pre_sleep_timeouts");
+NVACCEL_CNT(nvaccel_swdiag_hybrid_dma_us, gSurfWaitStats[kSwHybridDma].us, "local hybrid_dma us");
+NVACCEL_CNT(nvaccel_swdiag_hybrid_dma_over_8ms, gSurfWaitStats[kSwHybridDma].over_8ms, "local hybrid_dma over_8ms");
+NVACCEL_CNT(nvaccel_swdiag_hybrid_dma_over_16ms, gSurfWaitStats[kSwHybridDma].over_16ms, "local hybrid_dma over_16ms");
+NVACCEL_CNT(nvaccel_swdiag_hybrid_import_waits, gSurfWaitStats[kSwHybridImport].waits, "local hybrid_import waits");
+NVACCEL_CNT(nvaccel_swdiag_hybrid_import_timeouts, gSurfWaitStats[kSwHybridImport].timeouts, "local hybrid_import timeouts");
+NVACCEL_CNT(nvaccel_swdiag_hybrid_import_pre_sleep_timeouts, gSurfWaitStats[kSwHybridImport].pre_sleep_timeouts, "local hybrid_import pre_sleep_timeouts");
+NVACCEL_CNT(nvaccel_swdiag_hybrid_import_us, gSurfWaitStats[kSwHybridImport].us, "local hybrid_import us");
+NVACCEL_CNT(nvaccel_swdiag_hybrid_import_over_8ms, gSurfWaitStats[kSwHybridImport].over_8ms, "local hybrid_import over_8ms");
+NVACCEL_CNT(nvaccel_swdiag_hybrid_import_over_16ms, gSurfWaitStats[kSwHybridImport].over_16ms, "local hybrid_import over_16ms");
 static SInt64 gCntIopAsync, gCntIopAsyncRefused, gCntIopAsyncDrop;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_async, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopAsync, 0, "1 = the swap runs on a thread call and completes through signalTransactionInterrupt (Apple's shape); 0 = the earlier synchronous flip");
 NVACCEL_CNT(nvaccel_iop_async_flips,   gCntIopAsync,        "swaps completed asynchronously");
@@ -1892,6 +1950,49 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu);    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_on);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_marks); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_on);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_copied_present_waits);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_copied_present_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_copied_present_pre_sleep_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_copied_present_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_copied_present_over_8ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_copied_present_over_16ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_pageoff_unlocked_waits);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_pageoff_unlocked_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_pageoff_unlocked_pre_sleep_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_pageoff_unlocked_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_pageoff_unlocked_over_8ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_pageoff_unlocked_over_16ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_pageoff_locked_waits);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_pageoff_locked_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_pageoff_locked_pre_sleep_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_pageoff_locked_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_pageoff_locked_over_8ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_pageoff_locked_over_16ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_async_present_waits);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_async_present_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_async_present_pre_sleep_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_async_present_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_async_present_over_8ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_async_present_over_16ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_sync_present_waits);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_sync_present_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_sync_present_pre_sleep_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_sync_present_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_sync_present_over_8ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_sync_present_over_16ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_hybrid_dma_waits);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_hybrid_dma_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_hybrid_dma_pre_sleep_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_hybrid_dma_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_hybrid_dma_over_8ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_hybrid_dma_over_16ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_hybrid_import_waits);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_hybrid_import_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_hybrid_import_pre_sleep_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_hybrid_import_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_hybrid_import_over_8ms);
+    sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_hybrid_import_over_16ms);
     sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_wait); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_locked_not_owner); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_wait_max_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_refused); sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_drop);
@@ -2287,7 +2388,7 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
             retain(); holdRes.o = this;
             a->retain(); holdAccel.o = a;
             nvFamUnlock(a);
-            nvSurfWaitReady(sid);
+            nvSurfWaitReady(sid, kSwPageoffUnlocked);
             nvFamLock(a, false);
             uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
             if ((int)(ns / 1000) > gPoUnlockedMaxUs) gPoUnlockedMaxUs = (int)(ns / 1000);
@@ -2299,7 +2400,7 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
             if (!surf || !vm || !vm->fRmHandle || vm->fScanout || !vm->fBytes || !nvAccelRmHandles(fAccel, &h)) { NV_FAM_PAGEOFF(ev, a1, out, a3); return; }
         } else {
             if (gPoUnlocked && a && nvSurfIsPending(sid)) OSAddAtomic64(1, &gCntPoNotOwner);
-            nvSurfWaitReady(sid);
+            nvSurfWaitReady(sid, kSwPageoffLocked);
         }
     }
     IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
@@ -2481,7 +2582,7 @@ static void nvAccelIopAsyncRun(void *p0, void *)
     const unsigned head = (unsigned)(e - gIopAs);
     IOSurface *s = e->s; e->s = nullptr;
   again:
-    nvSurfWaitReady(s->getSurfaceID());   // WindowServer did not wait for this composite; the flip does, off its thread
+    nvSurfWaitReady(s->getSurfaceID(), kSwAsync);   // WindowServer did not wait for this composite; the flip does, off its thread
     const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
     IOReturn rr = sym ? e->fb->callPlatformFunction(sym, false, &e->f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
     if (sym) sym->release();
@@ -2609,7 +2710,7 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     struct NVRMFlipRequest f; nvSVZero(&f, sizeof f);
     f.version = NVRM_FLIP_ABI_VERSION; f.kapiMemory = kmem; f.allocationCookie = vm->fAllocationCookie; f.width = (unsigned)W; f.height = (unsigned)H; f.pitch = (unsigned)P;
     if (gIopAsync && pipe) return nvAccelIopAsyncStart(pipe, fb, head, s, &f);
-    nvSurfWaitReady(s->getSurfaceID());
+    nvSurfWaitReady(s->getSurfaceID(), kSwSync);
     const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
     IOReturn rr = sym ? fb->callPlatformFunction(sym, false, &f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
     if (sym) sym->release();
@@ -2795,7 +2896,7 @@ struct NVHyDmaCtx {
     NVDisplayPipe *pipe; IOService *fb; IOSurface *s; const OSSymbol *sym; NVResource *res; NVVidMemory *vm; NVRMRmHandles h;
     NMHybridReq q; unsigned long long len; unsigned id; void *cache; NVAccel *accel;
 };
-static int hyDmaRender(void *c) { NVHyDmaCtx *x = (NVHyDmaCtx *)c; nvSurfWaitReady(x->id); return 0; }
+static int hyDmaRender(void *c) { NVHyDmaCtx *x = (NVHyDmaCtx *)c; nvSurfWaitReady(x->id, kSwHybridDma); return 0; }
 static int hyDmaLockLookup(void *c)
 {
     NVHyDmaCtx *x = (NVHyDmaCtx *)c;
@@ -2974,7 +3075,7 @@ static bool nvAccelHybridImport(IOService *fb, unsigned head, IOSurface *s, NVVi
     if (slot < 0 || slot >= NMH_SLOTS) HYFAIL(NMH_E_BUSY);
     if (q.evictedId) for (int i = 0; i < NMH_SLOTS; i++) if (gHyMd[head][i] && gHyMdId[head][i] == q.evictedId) nvAccelHybridRelease(head, i);
     // the surface's pixels must be final: the GPU done with them, and in system memory where the other GPU reads them
-    nvSurfWaitReady(id);
+    nvSurfWaitReady(id, kSwHybridImport);
     const unsigned long long len = (unsigned long long)q.pitch * q.height;
     // zero copy: the frame stays in the NVIDIA GPU's memory and the table entries point at its BAR1 window. The GPU's memory is the newest
     // copy, so there is nothing to page out or flush; a frame that does not fit the window or sits off a page boundary takes the paths below.
