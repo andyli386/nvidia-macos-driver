@@ -105,11 +105,22 @@ static uint16_t nvmtl_pci_vendor_of(io_service_t accel)
 /* the vendor of the accelerator a Metal device was made on (0 if the port is neither of ours); the first one wins */
 /* registry entry id of the accelerator this process is bound to; 0 = not bound (the first accelerator is used) */
 uint64_t nvmtl_card_registry_id;
+/* Actual accelerator supplied by Metal. Separate from the opt-in multi-GPU selector.
+ * A conflicting identity permanently disqualifies this process from the split path. */
+static _Atomic uint64_t g_mark_accel_id;
 uint16_t nvmtl_vk_set_accelerator(mach_port_t accel)
 {
     uint16_t v = 0;
     if (accel && IOObjectConformsTo(accel, "NMXAccel")) { v = nvmtl_pci_vendor_of(accel); if (v != 0x1002 && v != 0x8086) v = 0; }
     else if (accel && IOObjectConformsTo(accel, "NVAccel")) v = 0x10de;
+    if (v == 0x10de) {
+        uint64_t id = 0;
+        if (IORegistryEntryGetRegistryEntryID(accel, &id) == KERN_SUCCESS && id) {
+            uint64_t zero = 0;
+            if (!atomic_compare_exchange_strong(&g_mark_accel_id, &zero, id) && zero != id)
+                atomic_store(&g_mark_accel_id, UINT64_MAX);
+        }
+    }
     if (v && !g_vendor) g_vendor = v;
     return v;
 }
@@ -2874,11 +2885,114 @@ int nvmtl_vk_surface_dirty(uint32_t surfaceID, uint32_t plane) { return nvmtl_vk
 /* the same mark, given up instead of waiting when the accelerator lock is taken (NVRM_SS_PLANE_TRYLOCK; only an NVAccel
    that publishes NVAccelSurfaceWait is asked): 0 marked, 1 the lock was taken, -1 refused */
 int nvmtl_vk_surface_dirty_try(uint32_t surfaceID, uint32_t plane) { return nvmtl_vk_surface_mark_newest(surfaceID, plane, 0x40000000u); }
-// WindowServer completion mark (NVAccel nvSurfGpuEscape), on NVK's surface escape: 0 = the kernel took it
+/* GPU_MARK uses the existing NVAccel bridge ABI, but never the ordinary
+ * resource/dirty connection. The kernel's own WindowServer authorization is
+ * unchanged. A successful probe selects a process-lifetime connection; it is
+ * not closed or switched while a surface may be pending. */
+typedef struct {
+    uint32_t version, sid, plane, hClient, hSrcClient, hSrcMemory, status, pad;
+    uint64_t size;
+} nvmtl_mark_escape;
+_Static_assert(sizeof(nvmtl_mark_escape) == 40, "surface share ABI size");
+_Static_assert(offsetof(nvmtl_mark_escape, size) == 32, "surface share ABI offset");
+static pthread_once_t g_mark_once = PTHREAD_ONCE_INIT;
+static io_connect_t g_mark_conn;
+static _Atomic uint64_t g_mark_failures, g_mark_slow;
+static _Atomic uint64_t g_mark_pending_count, g_mark_ready_count;
+static _Atomic uint64_t g_mark_pending_ns, g_mark_ready_ns;
+static uint32_t nvmtl_mark_ipc(io_connect_t conn, uint32_t sid, int pending,
+                               kern_return_t *transport)
+{
+    const nvmtl_mark_escape in = { .version = 2, .sid = sid,
+        .plane = 0x80000000u | (pending ? 1u : 0u), .status = 0x80000002u };
+    nvmtl_mark_escape out = { .status = 0x80000002u };
+    const uint64_t cmd = 0xE3u;
+    size_t n = sizeof out;
+    *transport = IOConnectCallMethod(conn, 1, &cmd, 1, &in, sizeof in,
+                                   NULL, NULL, &out, &n);
+    return *transport == KERN_SUCCESS && n == sizeof out &&
+           out.version == in.version && out.sid == sid && out.plane == in.plane
+        ? out.status : 0x80000002u;
+}
+static void nvmtl_mark_initialize(void)
+{
+    const char *who = getprogname();
+    const char *off = getenv("NVMTL_MARK_CHANNEL_LEGACY");
+    if (!who || strcmp(who, "WindowServer") || (off && !strcmp(off, "1"))) return;
+    uint64_t id = atomic_load(&g_mark_accel_id);
+    if (!id || id == UINT64_MAX || nvmtl_vk_vendor() != 0x10de ||
+        (nvmtl_card_registry_id && nvmtl_card_registry_id != id)) {
+        syslog(LOG_NOTICE, "NullMoth local: GPU_MARK legacy: unverified accelerator identity"); return;
+    }
+    /* The current kernel SURF dispatch resolves the first NVAccel. Only a
+     * unique, matching accelerator is eligible; no arbitrary first-card pick. */
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVAccel"), &it) != KERN_SUCCESS) {
+        syslog(LOG_NOTICE, "NullMoth local: GPU_MARK legacy: enumeration failed"); return;
+    }
+    io_service_t match = 0;
+    unsigned count = 0;
+    for (io_service_t svc; (svc = IOIteratorNext(it)); ) {
+        uint64_t current = 0;
+        ++count;
+        if (!match && IORegistryEntryGetRegistryEntryID(svc, &current) == KERN_SUCCESS && current == id)
+            match = svc;
+        else IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    if (count != 1 || !match || atomic_load(&g_mark_accel_id) != id) {
+        if (match) IOObjectRelease(match);
+        syslog(LOG_NOTICE, "NullMoth local: GPU_MARK legacy: accelerator count or identity mismatch"); return;
+    }
+    io_connect_t conn = 0;
+    kern_return_t kr = IOServiceOpen(match, mach_task_self(), 0x4E560000u, &conn);
+    IOObjectRelease(match);
+    if (kr != KERN_SUCCESS || !conn) {
+        syslog(LOG_NOTICE, "NullMoth local: GPU_MARK legacy: bridge open %#x", (unsigned)kr); return;
+    }
+    /* SID 0 is the kernel's existing non-mutating capability probe. */
+    uint32_t st = nvmtl_mark_ipc(conn, 0, 0, &kr);
+    if (st != 0) {
+        IOServiceClose(conn);
+        syslog(LOG_NOTICE, "NullMoth local: GPU_MARK legacy: probe %#x / %#x", st, (unsigned)kr); return;
+    }
+    g_mark_conn = conn;
+    syslog(LOG_NOTICE, "NullMoth local: GPU_MARK dedicated selected, registry %llu", (unsigned long long)id);
+}
 uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending)
 {
     if (!pnvk_surface_dirty || !g_dev) return 0x80000002u;
-    return pnvk_surface_dirty(g_dev, surfaceID, 0x80000000u | (pending ? 1u : 0u));
+    pthread_once(&g_mark_once, nvmtl_mark_initialize);
+    if (!g_mark_conn)
+        return pnvk_surface_dirty(g_dev, surfaceID, 0x80000000u | (pending ? 1u : 0u));
+    kern_return_t kr = KERN_SUCCESS;
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint32_t st = nvmtl_mark_ipc(g_mark_conn, surfaceID, pending, &kr);
+    /* Ready is idempotent for this surface while the caller holds the
+     * existing counted-hold lock. Retry only the same channel on transport
+     * failure, never clear a pending mark early or silently change routes. */
+    if (surfaceID && !pending && kr != KERN_SUCCESS)
+        st = nvmtl_mark_ipc(g_mark_conn, surfaceID, 0, &kr);
+    if (surfaceID) {
+        uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        atomic_fetch_add(pending ? &g_mark_pending_count : &g_mark_ready_count, 1);
+        atomic_fetch_add(pending ? &g_mark_pending_ns : &g_mark_ready_ns, ns);
+        if (ns >= 8000000ull) {
+            uint64_t n = atomic_fetch_add(&g_mark_slow, 1) + 1;
+            if (n <= 8 || n % 1024 == 0)
+                syslog(LOG_NOTICE, "NullMoth local: GPU_MARK slow %s sid=%u us=%llu count=%llu",
+                       pending ? "pending" : "ready", surfaceID, (unsigned long long)(ns / 1000),
+                       (unsigned long long)n);
+        }
+    }
+    if (st != 0 && surfaceID) {
+        uint64_t n = atomic_fetch_add(&g_mark_failures, 1) + 1;
+        if (n <= 8 || n % 1024 == 0)
+            syslog(LOG_ERR, "NullMoth local: GPU_MARK %s FAILED sid=%u status=%#x transport=%#x failures=%llu",
+                  pending ? "pending" : "ready", surfaceID, st, (unsigned)kr,
+                  (unsigned long long)n);
+    }
+    return st;
 }
 /* 1 when NVAccel publishes NVAccelSurfaceWait: its page-off waits for a surface WindowServer's GPU is still writing */
 int nvmtl_vk_accel_surface_wait(void)
@@ -8580,11 +8694,21 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
         }
         return -2;
     }
+    const uint64_t local_cleanup_begin = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     // Every submit up to this one has completed (one in-order queue): dead images whose last possible reader was
     // among them can go now (NVMTL_IMAGE_GRACE).
     if (c->fx_seq) { pthread_mutex_lock(&g_grace_lock); if (c->fx_seq > g_cmd_finished_seq) __atomic_store_n(&g_cmd_finished_seq, c->fx_seq, __ATOMIC_RELEASE); pthread_mutex_unlock(&g_grace_lock);
                      nvmtl_image_grace_reap(); nvmtl_page_cool_reap(); nvmtl_buffer_grace_reap(); nvmtl_slot_drop_reap();
                      nvmtl_tabshadow_tick(); }
+    const uint64_t local_cleanup_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - local_cleanup_begin;
+    if (getprogname() && !strcmp(getprogname(), "WindowServer") &&
+        (waited_ms >= 8 || local_cleanup_ns >= 8000000ull)) {
+        static _Atomic uint64_t slow;
+        uint64_t n = atomic_fetch_add(&slow, 1) + 1;
+        if (n <= 8 || n % 1024 == 0)
+            syslog(LOG_NOTICE, "NullMoth local: finish fence_ms=%ld reap_us=%llu count=%llu",
+                   waited_ms, (unsigned long long)(local_cleanup_ns / 1000), (unsigned long long)n);
+    }
     if (c->wseq && c->wseq != NVMTL_WSEQ_BLIND) {
         // The fence has already signalled, so the GPU is finished with this command buffer; the witness only certifies
         // its pool and address pages for reuse. A missing one used to switch the backend off for the whole process, and
