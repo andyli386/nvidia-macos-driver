@@ -325,17 +325,36 @@ static void nvmtl_cache_io(dispatch_block_t work) {
     dispatch_async(nvmtl_cache_io_queue(), work);
 }
 // The touch only keeps the trimmer's age order, so once per file per process is enough; memo hits would otherwise
-// queue a block on every lookup.
+// queue a block on every lookup. Some sandboxes allow reading/writing cache contents but refuse file-write-times.
+// After a permission refusal, stop optional last-use updates in that directory for this process. Cache reads,
+// stores and validation are independent of this bookkeeping; ENOENT (a concurrent trim) must not disable touches.
 static void nvmtl_cache_touch(NSString *path) {
     if (!path) return;
-    static NSMutableSet<NSString *> *touched; static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static NSMutableSet<NSString *> *touched, *noTimestampDirs;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     NSString *p = [path copy];
+    NSString *dir = [p stringByDeletingLastPathComponent];
     os_unfair_lock_lock(&lock);
     if (!touched) touched = [NSMutableSet set];
-    const BOOL first = ![touched containsObject:p];
+    const BOOL first = ![noTimestampDirs containsObject:dir] && ![touched containsObject:p];
     if (first) [touched addObject:p];
     os_unfair_lock_unlock(&lock);
-    if (first) nvmtl_cache_io(^{ utimes(p.fileSystemRepresentation, NULL); });
+    if (first) nvmtl_cache_io(^{
+        // A caller may have queued many distinct hits before the first refusal ran on the serial I/O queue.
+        os_unfair_lock_lock(&lock);
+        const BOOL blocked = [noTimestampDirs containsObject:dir];
+        os_unfair_lock_unlock(&lock);
+        if (blocked || utimes(p.fileSystemRepresentation, NULL) == 0) return;
+        const int err = errno;
+        if (err != EACCES && err != EPERM) return;
+        os_unfair_lock_lock(&lock);
+        if (!noTimestampDirs) noTimestampDirs = [NSMutableSet set];
+        const BOOL report = ![noTimestampDirs containsObject:dir];
+        [noTimestampDirs addObject:dir];
+        os_unfair_lock_unlock(&lock);
+        if (report) nvlog("cache touch: last-use updates disabled in %s for this process: %s (cache contents are unaffected)",
+                          dir.UTF8String, strerror(err));
+    });
 }
 // One line after the first 500 function-constant lookups and every 2000 after: a boot log then shows whether the
 // process (WindowServer above all) is translating or reading. Disk hits are the hits the memo did not serve.
