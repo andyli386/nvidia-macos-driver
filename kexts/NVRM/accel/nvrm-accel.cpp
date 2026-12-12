@@ -1844,11 +1844,11 @@ static bool nvSurfWaitReady(unsigned int id, NvSurfWaitPath path)
         if (ns >= 8000000ull) OSAddAtomic64(1, &stats.over_8ms);
         if (ns >= 16000000ull) OSAddAtomic64(1, &stats.over_16ms);
         if (trace && (!ready || ns >= 16000000ull)) {
-            const uint64_t n = OSAddAtomic64(1, &gSurfDiagLongEvents) + 1;
+            const SInt64 n = OSAddAtomic64(1, &gSurfDiagLongEvents) + 1;
             if (n <= 32 || (n & 63) == 0) {
                 uint64_t age = 0;
                 if (markTick) absolutetime_to_nanoseconds(mach_absolute_time() - markTick, &age);
-                ALOG("local surfwait path=%s sid=%u first_seq=%u last_seq=%u wait_us=%llu mark_age_us=%llu age_known=%u ready=%u count=%llu",
+                ALOG("local surfwait path=%s sid=%u first_seq=%u last_seq=%u wait_us=%llu mark_age_us=%llu age_known=%u ready=%u count=%lld",
                      gSurfDiagPathName[path], id, firstSeq, lastSeq, ns / 1000, age / 1000, markTick ? 1u : 0u, ready ? 1u : 0u, n);
             }
         }
@@ -2530,9 +2530,9 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
         OSAddAtomic64(1, &gPoDiagCopyCount);
         OSAddAtomic64(ns / 1000, &gPoDiagCopyUs);
         if (ns >= 8000000ull) {
-            const uint64_t n = OSAddAtomic64(1, &gPoDiagCopySlow) + 1;
+            const SInt64 n = OSAddAtomic64(1, &gPoDiagCopySlow) + 1;
             if (n <= 16 || (n & 63) == 0)
-                ALOG("local pageoff copy sid=%u cookie=%llu bytes=%llu total_us=%llu ce_us=%llu cpu_us=%llu status=%#x staged=%u count=%llu",
+                ALOG("local pageoff copy sid=%u cookie=%llu bytes=%llu total_us=%llu ce_us=%llu cpu_us=%llu status=%#x staged=%u count=%lld",
                      localCopySid, localCopyCookie, len, ns / 1000, usec, cpuUs, st, staged ? 1u : 0u, n);
         }
     }

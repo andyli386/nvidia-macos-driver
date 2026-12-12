@@ -24,6 +24,7 @@
 #include <vulkan/vulkan.h>
 #include <mach-o/loader.h>
 #include "nvmtl_vk.h"
+#include "nvmtl_local_diag.h"
 #include "nvmtl_dlss.h"
 #include "nvmtl_tex_upload.h"
 #include "nvmtl_fetch_copy.h"
@@ -8524,18 +8525,7 @@ static bool nvmtl_local_ws_diag(void) {
     const char *who = getprogname();
     return who && !strcmp(who, "WindowServer");
 }
-// Shared bounded log policy: first events are retained, later events are
-// sampled by elapsed monotonic time rather than every 1024th occurrence.
-static bool nvmtl_local_slow_log(_Atomic uint64_t *count, _Atomic uint64_t *last, uint64_t now) {
-    const uint64_t n = atomic_fetch_add(count, 1) + 1;
-    if (n <= 16) { atomic_store(last, now); return true; }
-    uint64_t prev = atomic_load(last);
-    return now >= prev && now - prev >= 1000000000ull &&
-           atomic_compare_exchange_strong(last, &prev, now);
-}
-static unsigned long long nvmtl_local_us(uint64_t a, uint64_t b) {
-    return a && b >= a ? (unsigned long long)((b-a)/1000) : 0;
-}
+
 nvmtl_inflight *nvmtl_vk_inflight_new(void) { return calloc(1, sizeof(nvmtl_inflight)); }
 void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n)

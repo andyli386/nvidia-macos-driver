@@ -1,3 +1,4 @@
+#include "nvmtl_local_diag.h"
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
