@@ -1762,6 +1762,14 @@ static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts;
 static int gSurfWaitMaxUs;
 // Local diagnostics: default off. Only collect existing waits after releasing the pending lock.
 static int gSurfWaitDiag;
+// Local observation only: sample the existing mark generation and wait,
+// never change the timeout, wake, mark-clear or copy semantics.
+static uint64_t gSurfDiagMarkTick[32];
+static SInt64 gSurfDiagLongEvents;
+static const char *const gSurfDiagPathName[kSwCount] = {
+    "copied_present", "pageoff_unlocked", "pageoff_locked", "async_present",
+    "sync_present", "hybrid_dma", "hybrid_import"
+};
 struct NvSurfWaitStats { SInt64 waits, timeouts, pre_sleep_timeouts, us, over_8ms, over_16ms; };
 static NvSurfWaitStats gSurfWaitStats[kSwCount];
 static const unsigned kSurfGpuWaitMs = 100;   // a GPU that has not finished a composite in 100 ms is hung; flip anyway
@@ -1788,6 +1796,7 @@ static void nvSurfMark(unsigned int id, bool pending)
     if (pending) {
         if (slot == 32) slot = oldest;   // 32 surfaces in flight at once is not a compositor; the oldest mark goes
         gSurfPend[slot].id = id; gSurfPend[slot].seq = ++gSurfPendSeq;
+        gSurfDiagMarkTick[slot] = gSurfWaitDiag ? mach_absolute_time() : 0;
     } else if (slot < 32 && gSurfPend[slot].id == id) {
         gSurfPend[slot].id = 0;
         IOLockWakeup(l, gSurfPend, false);
@@ -1802,11 +1811,19 @@ static bool nvSurfWaitReady(unsigned int id, NvSurfWaitPath path)
     uint64_t start = mach_absolute_time(), deadline = 0;
     clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &deadline);
     bool waited = false, ready = true;
+    const bool trace = gSurfWaitDiag != 0;
+    unsigned firstSeq = 0, lastSeq = 0;
+    uint64_t markTick = 0;
     IOLockLock(l);
     for (;;) {
         unsigned i = 0;
         while (i < 32 && gSurfPend[i].id != id) i++;
         if (i == 32) break;
+        if (trace) {
+            if (!firstSeq) firstSeq = gSurfPend[i].seq;
+            lastSeq = gSurfPend[i].seq;
+            markTick = gSurfDiagMarkTick[i];
+        }
         if (mach_absolute_time() >= deadline) { gSurfPend[i].id = 0; ready = false; break; }
         waited = true;
         IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
@@ -1826,6 +1843,15 @@ static bool nvSurfWaitReady(unsigned int id, NvSurfWaitPath path)
         OSAddAtomic64((SInt64)(ns / 1000), &stats.us);
         if (ns >= 8000000ull) OSAddAtomic64(1, &stats.over_8ms);
         if (ns >= 16000000ull) OSAddAtomic64(1, &stats.over_16ms);
+        if (trace && (!ready || ns >= 16000000ull)) {
+            const uint64_t n = OSAddAtomic64(1, &gSurfDiagLongEvents) + 1;
+            if (n <= 32 || (n & 63) == 0) {
+                uint64_t age = 0;
+                if (markTick) absolutetime_to_nanoseconds(mach_absolute_time() - markTick, &age);
+                ALOG("local surfwait path=%s sid=%u first_seq=%u last_seq=%u wait_us=%llu mark_age_us=%llu age_known=%u ready=%u count=%llu",
+                     gSurfDiagPathName[path], id, firstSeq, lastSeq, ns / 1000, age / 1000, markTick ? 1u : 0u, ready ? 1u : 0u, n);
+            }
+        }
     }
     return ready;
 }
@@ -1845,8 +1871,17 @@ static bool nvSurfIsPending(unsigned int id)
 // every RM call that needs it (VRAM imports, allocations, dirty marks) queued behind it. With this on, the page-off lets go
 // of the lock while it waits, only when the current thread owns it at one level, and takes it back before it goes on.
 // Off by default until it has run on a card: debug.nvaccel_pageoff_unlocked_wait=1 turns it on.
+// Local qualification: retain() of the accelerator is not proof that the
+// private family lock survives stop/teardown. Keep this experimental path off
+// until the lock lifetime and revalidation contract are proven on hardware.
 static int gPoUnlocked = 0;
 static SInt64 gCntPoUnlocked, gCntPoNotOwner;
+static SInt64 gPoDiagEligible, gPoDiagIneligible, gPoDiagCopyCount, gPoDiagCopyUs, gPoDiagCopySlow;
+NVACCEL_CNT(nvaccel_podiag_owner_one, gPoDiagEligible, "pending readbacks with explicit maker and one-level lock owner");
+NVACCEL_CNT(nvaccel_podiag_owner_other, gPoDiagIneligible, "pending readbacks without that owner proof");
+NVACCEL_CNT(nvaccel_podiag_copy_count, gPoDiagCopyCount, "pageoff copies reaching result under diagnostics");
+NVACCEL_CNT(nvaccel_podiag_copy_us, gPoDiagCopyUs, "pageoff copy-path elapsed us, excludes GPU pending wait");
+NVACCEL_CNT(nvaccel_podiag_copy_over_8ms, gPoDiagCopySlow, "pageoff copy-path elapsed >= 8 ms");
 static int gPoUnlockedMaxUs;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_pageoff_unlocked_wait, CTLFLAG_RW | CTLFLAG_LOCKED, &gPoUnlocked, 0, "1 = a page-off waits for the GPU without the accelerator lock");
 NVACCEL_CNT(nvaccel_pageoff_unlocked_waits,   gCntPoUnlocked, "page-offs that waited for the GPU without the accelerator lock");
@@ -1995,6 +2030,9 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_swdiag_hybrid_import_over_16ms);
     sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_wait); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_locked_not_owner); sysctl_register_oid(&sysctl__debug_nvaccel_pageoff_unlocked_wait_max_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_podiag_owner_one); sysctl_register_oid(&sysctl__debug_nvaccel_podiag_owner_other);
+    sysctl_register_oid(&sysctl__debug_nvaccel_podiag_copy_count); sysctl_register_oid(&sysctl__debug_nvaccel_podiag_copy_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_podiag_copy_over_8ms);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_refused); sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_drop);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_late);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h0);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h1);
@@ -2383,6 +2421,11 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     struct NVHold { OSObject *o = nullptr; ~NVHold() { if (o) o->release(); } } holdRes, holdAccel;
     {   const unsigned sid = _ZNK9IOSurface12getSurfaceIDEv(surf);
         NVAccel *a = NVAccel::resolve(fAccel);
+        if (gSurfWaitDiag && nvSurfIsPending(sid)) {
+            // Shadow eligibility: does not release a lock or change the path.
+            const bool owner = fAccel && a == fAccel && a->mayRelease();
+            OSAddAtomic64(1, owner ? &gPoDiagEligible : &gPoDiagIneligible);
+        }
         if (gPoUnlocked && a && nvSurfIsPending(sid) && a->mayRelease()) {
             const uint64_t t0 = mach_absolute_time();
             retain(); holdRes.o = this;
@@ -2403,6 +2446,9 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
             nvSurfWaitReady(sid, kSwPageoffLocked);
         }
     }
+    const uint64_t localCopyStart = gSurfWaitDiag ? mach_absolute_time() : 0;
+    const unsigned localCopySid = localCopyStart ? _ZNK9IOSurface12getSurfaceIDEv(surf) : 0;
+    const unsigned long long localCopyCookie = localCopyStart ? vm->fAllocationCookie : 0;
     IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
     if (!md || md->prepare(kIODirectionNone) != kIOReturnSuccess) {
         gNVSVPageoffFail++;
@@ -2479,6 +2525,17 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
         gNVSVPageoff++;
     } else gNVSVPageoffFail++;
     if (out) *out = ok;
+    if (localCopyStart) {
+        uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - localCopyStart, &ns);
+        OSAddAtomic64(1, &gPoDiagCopyCount);
+        OSAddAtomic64(ns / 1000, &gPoDiagCopyUs);
+        if (ns >= 8000000ull) {
+            const uint64_t n = OSAddAtomic64(1, &gPoDiagCopySlow) + 1;
+            if (n <= 16 || (n & 63) == 0)
+                ALOG("local pageoff copy sid=%u cookie=%llu bytes=%llu total_us=%llu ce_us=%llu cpu_us=%llu status=%#x staged=%u count=%llu",
+                     localCopySid, localCopyCookie, len, ns / 1000, usec, cpuUs, st, staged ? 1u : 0u, n);
+        }
+    }
     if (gNVSVPageoff + gNVSVPageoffFail <= 8 || ((gNVSVPageoff + gNVSVPageoffFail) & 1023) == 0)
         ALOG("surfvram pageoff: res %p %llu B on the copy engine -> %#x in %llu us%s + cpu %llu us (ok %u, failed %u, staged %u)",
              this, len, st, usec, staged ? " (staged)" : " (per page)", cpuUs, gNVSVPageoff, gNVSVPageoffFail, gNVSVStaged);
