@@ -15,6 +15,8 @@ fixture=r'''
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
+#include <syslog.h>
+#include "nvmtl_local_diag.h"
 // the process is WindowServer; the kernel's answer to the marks is markAnswer (-1 = an accelerator without them, the
 // default for the first arms; 0 = taken), and every mark is logged as "id:pending"
 static const char *test_progname(void){return "WindowServer";}
@@ -111,12 +113,29 @@ int main(void){@autoreleasepool{
  [markLog removeAllObjects];
  COMMIT(w1);COMMIT(w2);
  assert([nvmtl_ws_pending_holds countForObject:@4]==2);
+ NVMTLLocalMarkAge firstAge=nvmtl_local_mark_age[4];
+ assert(firstAge.sid==4&&firstAge.marks==2&&firstAge.first>0&&firstAge.last>=firstAge.first);
  nvmtl_surface_finish_writes(w1);
  assert(![markLog containsObject:@"4:0"]&&[nvmtl_ws_pending_holds countForObject:@4]==1);
  nvmtl_surface_finish_writes(w1);   // a second finish of the same buffer releases nothing more
  assert(![markLog containsObject:@"4:0"]&&[nvmtl_ws_pending_holds countForObject:@4]==1);
  nvmtl_surface_finish_writes(w2);
  assert([markLog.lastObject isEqual:@"4:0"]&&[nvmtl_ws_pending_holds countForObject:@4]==0);
+ assert(nvmtl_local_mark_age[4].sid==0);
+ // Diagnostic collisions must not associate timing from an unrelated surface.
+ nvmtl_local_mark_pending(4,1000,0,true);
+ nvmtl_local_mark_pending(260,2000,0,true);
+ assert(nvmtl_local_mark_take(4).sid==0);
+ assert(nvmtl_local_mark_take(260).first==2000);
+ assert(nvmtl_local_mark_take(260).sid==0);
+ // Bounded logging: first 16, then at most one per elapsed second.
+ _Atomic uint64_t logCount=0,lastLog=0;
+ for(unsigned k=0;k<16;k++)assert(nvmtl_local_slow_log(&logCount,&lastLog,100));
+ assert(!nvmtl_local_slow_log(&logCount,&lastLog,100));
+ assert(!nvmtl_local_slow_log(&logCount,&lastLog,1000000099ull));
+ assert(nvmtl_local_slow_log(&logCount,&lastLog,1000000100ull));
+ assert(!nvmtl_local_slow_log(&logCount,&lastLog,1000000100ull));
+ assert(nvmtl_local_us(1000,4000)==3&&nvmtl_local_us(4000,1000)==0);
  assert(nvmtl_surface_writers.count==0&&!nvmtl_ws_deferred.count);
  printf("PASS (kernel half %s): aliases, CPU seeds, queues, planes, private backing, latest writer, weak lifetime, 1000 cleanup "
         "cycles, WindowServer commit: %s, CPU edits still import, overlapping writers release the kernel mark once, with "
@@ -143,6 +162,6 @@ assert pend.index('nvmtl_vk_surface_dirty(')<pend.index('nvmtl_ws_mark(n.unsigne
 print('PASS: production commit order: kernel marks outside the class lock, VRAM marks before pending marks, records after both')
 with tempfile.TemporaryDirectory() as d:
  p=pathlib.Path(d);(p/'test.m').write_text(fixture+helpers+checks)
- subprocess.run(['clang','-fobjc-arc','-framework','Foundation',str(p/'test.m'),'-o',str(p/'test')],check=True)
+ subprocess.run(['clang','-fobjc-arc','-I',str(root/'plugin'),'-framework','Foundation',str(p/'test.m'),'-o',str(p/'test')],check=True)
  import os
  for half in ('1','0'): subprocess.run([str(p/'test')],check=True,env=dict(os.environ,KERNEL_HALF=half))
