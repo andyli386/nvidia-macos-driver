@@ -100,7 +100,21 @@ static BOOL nvmtl_ws_kernel_waits(void) {
     return atomic_load(&nvmtl_ws_marks_on) == 1;
 }
 static const void *const nvmtl_ws_marks_key = &nvmtl_ws_marks_key;
-static void nvmtl_ws_mark(uint32_t sid, BOOL pending) { (void)nvmtl_vk_surface_gpu_mark(sid, pending); }
+static uint32_t nvmtl_ws_mark(uint32_t sid, BOOL pending) { return nvmtl_vk_surface_gpu_mark(sid, pending); }
+// Fixed-size diagnostic table, under the EXISTING surface-holds lock.
+// Collision/overflow only loses an observation, never alters the mark protocol.
+typedef struct { uint32_t sid, marks, status; uint64_t first, last; } NVMTLLocalMarkAge;
+static NVMTLLocalMarkAge nvmtl_local_mark_age[256];
+static void nvmtl_local_mark_pending(uint32_t sid, uint64_t tick, uint32_t status, bool first) {
+    NVMTLLocalMarkAge *a = &nvmtl_local_mark_age[sid & 255u];
+    if (first) *a = (NVMTLLocalMarkAge){sid, 1, status, tick, tick};
+    else if (a->sid == sid) { ++a->marks; a->status |= status; a->last = tick; }
+}
+static NVMTLLocalMarkAge nvmtl_local_mark_take(uint32_t sid) {
+    NVMTLLocalMarkAge *a = &nvmtl_local_mark_age[sid & 255u];
+    if (a->sid != sid) return (NVMTLLocalMarkAge){0};
+    NVMTLLocalMarkAge result = *a; *a = (NVMTLLocalMarkAge){0}; return result;
+}
 // Marking WindowServer's surfaces newest in VRAM at commit is only safe when NVAccel's page-off waits for a pending
 // surface (NVAccelSurfaceWait). Without that wait a CPU lock or a copied present pages the surface off while the GPU
 // is still drawing it: blank window panes, a torn band, a Dock without its icons. Such an accelerator (a package that
@@ -155,14 +169,28 @@ static void nvmtl_ws_defer(NVMTLCommandBuffer *owner, NVMTLTexture *t, BOOL dirt
 // One holder lets go of a surface. The last one releases the kernel mark and moves the textures waiting for it to settled.
 static void nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableArray *settled) {
     NSNumber *n = @(sid);
+    NVMTLLocalMarkAge age = {0};
+    uint32_t readyStatus = 0;
     @synchronized (nvmtl_ws_lock()) {
         if (![holds->ids containsObject:n]) return;
         [holds->ids removeObject:n];
         [nvmtl_ws_pending_holds removeObject:n];
         if ([nvmtl_ws_pending_holds countForObject:n]) return;
-        nvmtl_ws_mark(sid, NO);
+        readyStatus = nvmtl_ws_mark(sid, NO);
+        age = nvmtl_local_mark_take(sid);
         NSArray *waiting = nvmtl_ws_deferred[n];
         if (waiting) { [settled addObjectsFromArray:waiting]; [nvmtl_ws_deferred removeObjectForKey:n]; }
+    }
+    // Log outside the holds lock; never delay the ready IPC to emit a log.
+    if (age.sid == sid && age.first) {
+        const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const unsigned long long hold_us = nvmtl_local_us(age.first, end);
+        static _Atomic uint64_t slow, last;
+        if ((hold_us >= 16000 || age.status || readyStatus) &&
+            nvmtl_local_slow_log(&slow, &last, end))
+            syslog(LOG_NOTICE, "NullMoth local: surface hold sid=%u hold_us=%llu last_mark_us=%llu marks=%u pending_status=%#x ready_status=%#x slow=%llu",
+                   sid, hold_us, nvmtl_local_us(age.last, end), age.marks, age.status, readyStatus,
+                   (unsigned long long)atomic_load(&slow));
     }
 }
 // Publishes what was waiting, after the marks are released. Returns NO when one of cb's own textures could not be
@@ -227,7 +255,13 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     }
     @synchronized (nvmtl_ws_lock()) {
         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
-        for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES); }
+        for (NSNumber *n in ids) {
+            const bool first = [nvmtl_ws_pending_holds countForObject:n] == 0;
+            [nvmtl_ws_pending_holds addObject:n];
+            const uint64_t tick = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            const uint32_t status = nvmtl_ws_mark(n.unsignedIntValue, YES);
+            nvmtl_local_mark_pending(n.unsignedIntValue, tick, status, first);
+        }
     }
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }

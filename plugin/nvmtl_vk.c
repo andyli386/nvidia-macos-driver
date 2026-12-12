@@ -8516,7 +8516,26 @@ static void nvmtl_pre_drop(nvmtl_prologue *p)
     for (unsigned i = 0; i < p->nhold; i++) if (p->hold[i] && nvmtl_pre_release_hook) nvmtl_pre_release_hook(p->hold[i]);
     p->nhold = 0;
 }
-struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; };
+struct nvmtl_inflight {
+    nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8];
+    uint64_t local_submit_mutex_us, local_submit_begin_ns, local_submit_return_ns;
+};
+static bool nvmtl_local_ws_diag(void) {
+    const char *who = getprogname();
+    return who && !strcmp(who, "WindowServer");
+}
+// Shared bounded log policy: first events are retained, later events are
+// sampled by elapsed monotonic time rather than every 1024th occurrence.
+static bool nvmtl_local_slow_log(_Atomic uint64_t *count, _Atomic uint64_t *last, uint64_t now) {
+    const uint64_t n = atomic_fetch_add(count, 1) + 1;
+    if (n <= 16) { atomic_store(last, now); return true; }
+    uint64_t prev = atomic_load(last);
+    return now >= prev && now - prev >= 1000000000ull &&
+           atomic_compare_exchange_strong(last, &prev, now);
+}
+static unsigned long long nvmtl_local_us(uint64_t a, uint64_t b) {
+    return a && b >= a ? (unsigned long long)((b-a)/1000) : 0;
+}
 nvmtl_inflight *nvmtl_vk_inflight_new(void) { return calloc(1, sizeof(nvmtl_inflight)); }
 void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n)
@@ -8586,7 +8605,11 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     const uint64_t sC = nvmtl_perf_now();
     if (result != VK_SUCCESS) { nvmtl_cmd_retire(c); return -1; }
     nvmtl_prologue *const pre = &f->pre;
+    const bool local_trace = nvmtl_local_ws_diag();
+    const uint64_t local_lock_start = local_trace ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     pthread_mutex_lock(&nvmtl_submit_mutex);
+    if (local_trace)
+        f->local_submit_mutex_us = nvmtl_local_us(local_lock_start, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
     if (pro && nvmtl_pre_submit_hook) {
         nvmtl_prologue *const up = g_pre_cur; g_pre_cur = pre;
         const int k0 = g_perf_kind; g_perf_kind |= 1; nvmtl_pre_submit_hook(); g_perf_kind = k0;
@@ -8614,7 +8637,9 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     nvmtl_wit_control(wseq);
     const uint64_t sE = nvmtl_perf_now();
     if (pt[0]) { pt[1] = pt[0] + (sA - pt[0]) + (sD - sC); pt[2] = pt[1] + (sB - sA) + (sE - sD); pt[3] = pt[2] + (sC - sB); }
+    if (local_trace) f->local_submit_begin_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
+    if (local_trace) f->local_submit_return_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     /* Keep the software sequence in the same order as actual queue submissions.
        A later submit must never acquire an earlier lifetime sequence. */
     c->fx_seq = nvmtl_life_submit();
@@ -8638,6 +8663,8 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     nvk_cmdbuf *const c = f->c; const VkFence fence = f->fence; uint64_t *const pt = f->pt;
     nvmtl_prologue *const pre = &f->pre;
     const long budget_ms = nvmtl_gpu_wait_budget_ms();
+    const bool local_trace = f->local_submit_return_ns != 0;
+    const uint64_t local_finish_enter = local_trace ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     const uint64_t w0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     VkResult wr; long waited_ms = 0, said_ms = 0;
     // A fence that is late is a GPU that is busy, not a GPU that is gone. Giving up at the budget used to disable the
@@ -8663,6 +8690,7 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
             nvlog("vk: fence still pending after %ld ms (budget %ld ms) in %s - waiting on, the device has not reported a loss", waited_ms, budget_ms, getprogname());
         }
     }
+    const uint64_t local_fence_done = local_trace ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     pt[5] = nvmtl_perf_now();
     atomic_fetch_add(&g_submit_wait_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - w0);
     atomic_fetch_add(&g_submit_waits, 1);
@@ -8701,14 +8729,8 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
                      nvmtl_image_grace_reap(); nvmtl_page_cool_reap(); nvmtl_buffer_grace_reap(); nvmtl_slot_drop_reap();
                      nvmtl_tabshadow_tick(); }
     const uint64_t local_cleanup_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - local_cleanup_begin;
-    if (getprogname() && !strcmp(getprogname(), "WindowServer") &&
-        (waited_ms >= 8 || local_cleanup_ns >= 8000000ull)) {
-        static _Atomic uint64_t slow;
-        uint64_t n = atomic_fetch_add(&slow, 1) + 1;
-        if (n <= 8 || n % 1024 == 0)
-            syslog(LOG_NOTICE, "NullMoth local: finish fence_ms=%ld reap_us=%llu count=%llu",
-                   waited_ms, (unsigned long long)(local_cleanup_ns / 1000), (unsigned long long)n);
-    }
+    // Additional stages below (witness, timing results, retiring objects)
+    // are included in the final observation, not conflated with the fence.
     if (c->wseq && c->wseq != NVMTL_WSEQ_BLIND) {
         // The fence has already signalled, so the GPU is finished with this command buffer; the witness only certifies
         // its pool and address pages for reuse. A missing one used to switch the backend off for the whole process, and
@@ -8766,7 +8788,27 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
             nvlog("vk: pre-submit prologue census: %llu submits carried %llu managed uploads + %llu zero fills (%llu KB) - each WAS its own submit; %llu prologues failed",
                   k + 1, (unsigned long long)g_pre_copies, (unsigned long long)g_pre_fills, (unsigned long long)(g_pre_bytes >> 10), (unsigned long long)g_pre_fail);
     }
+    const uint64_t local_seq = local_trace ? c->fx_seq : 0;
+    double local_gpu_start = 0, local_gpu_end = 0;
+    const bool local_gpu_valid = local_trace && c->timing.valid &&
+        nvmtl_vk_interval_seconds(&c->timing, &local_gpu_start, &local_gpu_end) == 0;
     nvmtl_cmd_retire(c);
+    if (local_trace) {
+        const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const unsigned long long mutex_us = f->local_submit_mutex_us;
+        const unsigned long long submit_us = nvmtl_local_us(f->local_submit_begin_ns, f->local_submit_return_ns);
+        const unsigned long long dispatch_us = nvmtl_local_us(f->local_submit_return_ns, local_finish_enter);
+        const unsigned long long fence_us = nvmtl_local_us(local_finish_enter, local_fence_done);
+        const unsigned long long post_us = nvmtl_local_us(local_fence_done, end);
+        static _Atomic uint64_t slow, last;
+        if ((mutex_us >= 8000 || submit_us >= 8000 || dispatch_us >= 8000 || fence_us >= 8000 || post_us >= 8000) &&
+            nvmtl_local_slow_log(&slow, &last, end))
+            syslog(LOG_NOTICE, "NullMoth local: submit seq=%llu mutex_us=%llu submit_us=%llu dispatch_us=%llu fence_us=%llu grace_us=%llu post_us=%llu gpu_known=%u gpu_us=%.1f slow=%llu",
+                   (unsigned long long)local_seq, mutex_us, submit_us, dispatch_us, fence_us,
+                   (unsigned long long)(local_cleanup_ns / 1000), post_us, local_gpu_valid ? 1u : 0u,
+                   local_gpu_valid ? (local_gpu_end-local_gpu_start)*1000000.0 : 0.0,
+                   (unsigned long long)atomic_load(&slow));
+    }
     pt[7] = nvmtl_perf_now();
     nvmtl_perf_submit(perf_sets, pt);
     return 0;
