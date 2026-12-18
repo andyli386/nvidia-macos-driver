@@ -34,7 +34,7 @@ rm="$bundle/Contents/MacOS/NVRM"
 /usr/bin/python3 -IB tools/r9000p/ce81/check-registrations.py --binary "$fb"
 /usr/bin/shasum -a 256 "$fb" "$rm"
 (cd "$out" && /usr/bin/shasum -a 256 -c - <<'HASH'
-f613038b617eced85924588b8435bc2e8d85d3bb058a65a43def3c3b7782c96a  fb/NVRMFB.kext/Contents/MacOS/NVRMFB
+20dc2dbd2bff7f413dbe3479df754ceb6ec071443fac72a14b1d89e35d1eef2a  fb/NVRMFB.kext/Contents/MacOS/NVRMFB
 b50b54191e2ba01234ab889a0e8e0e16dfd7cfc7581ee2e5befe21866c18c4e5  rm/NVRM.kext/Contents/MacOS/NVRM
 HASH
 )
