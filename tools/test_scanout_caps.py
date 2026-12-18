@@ -39,7 +39,7 @@ struct Kms {
 };
 static int gNDpy = -1;   // displays found at boot (the reservation shares the BAR between them)
 struct NVRMNVDAFramebuffer {
-    Kms *fKms=nullptr;void *fDev=this;unsigned fDisplay=1,fIndex=0;
+    bool fStandbyDP=false; Kms *fKms=nullptr;void *fDev=this;unsigned fDisplay=1,fIndex=0;
     NvU32 fW=0,fH=0,fScalerMaxW=0,fScalerMaxH=0,fRasterMaxW=0;
     NvU64 fSize=0,fAllocSize=0,fModesAllocSize=0,fBarLen=0;
     NvU32 fPanelW=0,fPanelH=0;
@@ -55,6 +55,9 @@ static NvU32 oldRasterMaxW(NvU32 fW){ NvU32 r=fW*2>7680?7680:fW*2; return r<fW?f
 '''
 checks = r'''
 int main() {
+    NVRMNVDAFramebuffer dp; dp.fStandbyDP=true; dp.fW=3840; dp.fH=2160;
+    dp.fSize=3840ull*2160*4; dp.computeScanoutCaps(256);
+    assert(dp.fScalerMaxW==3840 && dp.fScalerMaxH==2160 && dp.fAllocSize>=dp.fSize);
     // 32:9 ultrawide the firmware lit at 1920x1080: native raster is 5120x1440 (and the panel also lists 7680x2160)
     Kms uw;uw.modes={mode(1920,1080,60),mode(2560,1440,60),mode(5120,1440,120),mode(7680,2160,60)};
     NVRMNVDAFramebuffer f;f.fKms=&uw;f.fW=1920;f.fH=1080;f.fSize=1920ull*1080*4;
