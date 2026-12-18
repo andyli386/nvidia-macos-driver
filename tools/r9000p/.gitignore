@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.o
+*.log
+*.tsv
+*.kext/
+kms-local/
+ce81/Install-CE81.py
+ce81/measure-sizes81
+ce81/sizes-81-*/
+templates/Install-*.py
+templates/CE81-Next.py

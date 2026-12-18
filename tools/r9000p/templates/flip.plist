@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>local.r9000p.deferred-flip</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>set -eu
+[ "$(/sbin/sha256 -q /Library/Extensions/NVRMFB.kext/Contents/MacOS/NVRMFB)" = "f613038b617eced85924588b8435bc2e8d85d3bb058a65a43def3c3b7782c96a" ] || exit 0
+n=0
+while [ "$n" -lt 60 ]; do
+    v=$(/usr/sbin/sysctl -n debug.nvrmfb_flip_latch 2&gt;/dev/null || :)
+    case "$v" in
+      1) /usr/sbin/sysctl -w debug.nvrmfb_flip_latch=2 &gt;/dev/null
+         [ "$(/usr/sbin/sysctl -n debug.nvrmfb_flip_latch)" = 2 ]
+         exit 0 ;;
+      2) exit 0 ;;
+      '') n=$((n+1)); /bin/sleep 2 ;;
+      *) exit 0 ;;
+    esac
+done
+exit 0
+</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>

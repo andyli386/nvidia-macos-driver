@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""R9000P CE8.1. Register missing framebuffer controls, retain the CE8 RM and DP audio. No automatic activation or reboot."""
+import base64,zlib,uuid,tempfile,runpy,plistlib
+import os, sys, json, hashlib, stat, subprocess, pathlib, re, ctypes, fcntl, signal, datetime, shutil
+from pathlib import Path, PurePosixPath
+from contextlib import contextmanager
+
+ROOT=Path("/Library/NullMoth")
+EXT=Path("/Library/Extensions")
+GB=Path("/Library/GPUBundles")
+KC=Path("/Library/KernelCollections/AuxiliaryKernelExtensions.kc")
+OTHER=Path("/Library/Apple/System/Library/Extensions/AppleMobileDevice.kext")
+NAMES=("NVRM","NVRMFB","NVRMAGDC","NVAccel")
+GPU_IDS={"com.nullmoth."+n for n in NAMES}
+ENV={"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","LC_ALL":"C","LANG":"C"}
+
+FB=EXT/"NVRMFB.kext/Contents/MacOS/NVRMFB"
+INFO=FB.parent.parent/"Info.plist"
+WORK=ROOT
+TX=ROOT/"r9000p-ce-zero-v8-1"
+BACKUP=TX/"backup"
+JOURNAL=TX/"journal.json"
+OLD_KC=@@PRIVATE_OLD_KC@@
+OLD_FB='57488564c23aacd41e70dec44eef8d42f1e57fa28599964ab90d11c501f65de7'
+OLD_ID='BBC60F21-AFCA-366B-9913-D52B515E1F1A'
+FLIP=Path("/Library/LaunchDaemons/local.r9000p.deferred-flip.plist")
+OLD_JOB=b'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>Label</key>\n\t<string>local.r9000p.deferred-flip</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/bin/sh</string>\n\t\t<string>-c</string>\n\t\t<string>set -eu\n[ "$(/sbin/sha256 -q /Library/Extensions/NVRMFB.kext/Contents/MacOS/NVRMFB)" = "57488564c23aacd41e70dec44eef8d42f1e57fa28599964ab90d11c501f65de7" ] || exit 0\nn=0\nwhile [ "$n" -lt 60 ]; do\n    v=$(/usr/sbin/sysctl -n debug.nvrmfb_flip_latch 2&gt;/dev/null || :)\n    case "$v" in\n      1) /usr/sbin/sysctl -w debug.nvrmfb_flip_latch=2 &gt;/dev/null\n         [ "$(/usr/sbin/sysctl -n debug.nvrmfb_flip_latch)" = 2 ]\n         exit 0 ;;\n      2) exit 0 ;;\n      \'\') n=$((n+1)); /bin/sleep 2 ;;\n      *) exit 0 ;;\n    esac\ndone\nexit 0\n</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n</dict>\n</plist>\n'
+NEW_JOB=b'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>Label</key>\n\t<string>local.r9000p.deferred-flip</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/bin/sh</string>\n\t\t<string>-c</string>\n\t\t<string>set -eu\n[ "$(/sbin/sha256 -q /Library/Extensions/NVRMFB.kext/Contents/MacOS/NVRMFB)" = "f613038b617eced85924588b8435bc2e8d85d3bb058a65a43def3c3b7782c96a" ] || exit 0\nn=0\nwhile [ "$n" -lt 60 ]; do\n    v=$(/usr/sbin/sysctl -n debug.nvrmfb_flip_latch 2&gt;/dev/null || :)\n    case "$v" in\n      1) /usr/sbin/sysctl -w debug.nvrmfb_flip_latch=2 &gt;/dev/null\n         [ "$(/usr/sbin/sysctl -n debug.nvrmfb_flip_latch)" = 2 ]\n         exit 0 ;;\n      2) exit 0 ;;\n      \'\') n=$((n+1)); /bin/sleep 2 ;;\n      *) exit 0 ;;\n    esac\ndone\nexit 0\n</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n</dict>\n</plist>\n'
+RM=EXT/"NVRM.kext/Contents/MacOS/NVRM"
+RM_SHA='b50b54191e2ba01234ab889a0e8e0e16dfd7cfc7581ee2e5befe21866c18c4e5'
+OLD_RM_ID='226E673F-CB16-3E37-95B6-A48A07485A52'
+NEW_RM_ID='226E673F-CB16-3E37-95B6-A48A07485A52'
+NEW_RM='b50b54191e2ba01234ab889a0e8e0e16dfd7cfc7581ee2e5befe21866c18c4e5'
+PAGE='/Library/LaunchDaemons/local.r9000p.pageoff-wait.plist'
+PAGE=Path(PAGE)
+OLD_PAGE=b'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>Label</key>\n\t<string>local.r9000p.pageoff-wait</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/bin/sh</string>\n\t\t<string>-c</string>\n\t\t<string>set -efu\nexport LC_ALL=C\n[ "$(/usr/bin/sw_vers -buildVersion)" = 25G342 ] || exit 0\nn=0\nwhile [ "$n" -lt 45 ]; do\n  v=$(/usr/sbin/sysctl -n debug.nvaccel_pageoff_unlocked_wait 2&gt;/dev/null || :)\n  case "$v" in 0) break ;; "") n=$((n+1)); /bin/sleep 2 ;; *) exit 0 ;; esac\ndone\n[ "$v" = 0 ] || exit 0\nloaded=$(/usr/sbin/kextstat 2&gt;/dev/null) || exit 0\n[ "$(/sbin/sha256 -q /Library/Extensions/NVRM.kext/Contents/MacOS/NVRM)" = b50b54191e2ba01234ab889a0e8e0e16dfd7cfc7581ee2e5befe21866c18c4e5 ] || exit 0\n[ "$(printf \'%s\\n\' "$loaded" | /usr/bin/awk \'$6=="com.nullmoth.NVRM" {print toupper($8)}\')" = 226E673F-CB16-3E37-95B6-A48A07485A52 ] || exit 0\n[ "$(/sbin/sha256 -q /Library/Extensions/NVRMFB.kext/Contents/MacOS/NVRMFB)" = 57488564c23aacd41e70dec44eef8d42f1e57fa28599964ab90d11c501f65de7 ] || exit 0\n[ "$(printf \'%s\\n\' "$loaded" | /usr/bin/awk \'$6=="com.nullmoth.NVRMFB" {print toupper($8)}\')" = BBC60F21-AFCA-366B-9913-D52B515E1F1A ] || exit 0\n[ "$(/sbin/sha256 -q /Library/Extensions/NVAccel.kext/Contents/MacOS/NVAccel)" = f025cedb7382ae86ba185743fb982b67e16d107f4ab56eb57bab4c42edf53805 ] || exit 0\n[ "$(printf \'%s\\n\' "$loaded" | /usr/bin/awk \'$6=="com.nullmoth.NVAccel" {print toupper($8)}\')" = B585C223-11E8-39CF-B0C6-0C188F9B1F62 ] || exit 0\n[ "$(/usr/sbin/sysctl -n debug.nvaccel_pageoff_unlocked_wait)" = 0 ] || exit 0\n/usr/sbin/sysctl -w debug.nvaccel_pageoff_unlocked_wait=1 &gt;/dev/null\n[ "$(/usr/sbin/sysctl -n debug.nvaccel_pageoff_unlocked_wait)" = 1 ]\n</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n</dict>\n</plist>\n'
+NEW_PAGE=b'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>Label</key>\n\t<string>local.r9000p.pageoff-wait</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/bin/sh</string>\n\t\t<string>-c</string>\n\t\t<string>set -efu\nexport LC_ALL=C\n[ "$(/usr/bin/sw_vers -buildVersion)" = 25G342 ] || exit 0\nn=0\nwhile [ "$n" -lt 45 ]; do\n  v=$(/usr/sbin/sysctl -n debug.nvaccel_pageoff_unlocked_wait 2&gt;/dev/null || :)\n  case "$v" in 0) break ;; "") n=$((n+1)); /bin/sleep 2 ;; *) exit 0 ;; esac\ndone\n[ "$v" = 0 ] || exit 0\nloaded=$(/usr/sbin/kextstat 2&gt;/dev/null) || exit 0\n[ "$(/sbin/sha256 -q /Library/Extensions/NVRM.kext/Contents/MacOS/NVRM)" = b50b54191e2ba01234ab889a0e8e0e16dfd7cfc7581ee2e5befe21866c18c4e5 ] || exit 0\n[ "$(printf \'%s\\n\' "$loaded" | /usr/bin/awk \'$6=="com.nullmoth.NVRM" {print toupper($8)}\')" = 226E673F-CB16-3E37-95B6-A48A07485A52 ] || exit 0\n[ "$(/sbin/sha256 -q /Library/Extensions/NVRMFB.kext/Contents/MacOS/NVRMFB)" = f613038b617eced85924588b8435bc2e8d85d3bb058a65a43def3c3b7782c96a ] || exit 0\n[ "$(printf \'%s\\n\' "$loaded" | /usr/bin/awk \'$6=="com.nullmoth.NVRMFB" {print toupper($8)}\')" = D19D4D51-4BB0-38E7-9346-9BD1A6C45C30 ] || exit 0\n[ "$(/sbin/sha256 -q /Library/Extensions/NVAccel.kext/Contents/MacOS/NVAccel)" = f025cedb7382ae86ba185743fb982b67e16d107f4ab56eb57bab4c42edf53805 ] || exit 0\n[ "$(printf \'%s\\n\' "$loaded" | /usr/bin/awk \'$6=="com.nullmoth.NVAccel" {print toupper($8)}\')" = B585C223-11E8-39CF-B0C6-0C188F9B1F62 ] || exit 0\n[ "$(/usr/sbin/sysctl -n debug.nvaccel_pageoff_unlocked_wait)" = 0 ] || exit 0\n/usr/sbin/sysctl -w debug.nvaccel_pageoff_unlocked_wait=1 &gt;/dev/null\n[ "$(/usr/sbin/sysctl -n debug.nvaccel_pageoff_unlocked_wait)" = 1 ]\n</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n</dict>\n</plist>\n'
+LIVE=(FB,FLIP,PAGE,KC)
+TARGETS=list(map(str,LIVE))
+CACHE_TARGETS=set()
+NEW_FB='f613038b617eced85924588b8435bc2e8d85d3bb058a65a43def3c3b7782c96a'
+NEW_ID='D19D4D51-4BB0-38E7-9346-9BD1A6C45C30'
+PRIOR=ROOT/"r9000p-ce-zero-v8"
+PRIOR_HASH=@@PRIVATE_PRIOR_HASH@@
+def require(valid,msg):
+    if not valid:raise RuntimeError(msg)
+def regular(p,admin=True):
+    require(p.resolve(strict=True)==p,"unexpected link: "+str(p))
+    s=p.lstat()
+    require(stat.S_ISREG(s.st_mode) and s.st_nlink==1,"unexpected file: "+str(p))
+    if admin:require(s.st_uid==0 and not s.st_mode&0o022,"unsafe file ownership: "+str(p))
+def load(p,digest,admin):
+    regular(p,admin)
+    require(hashlib.sha256(p.read_bytes()).hexdigest()==digest,"unexpected control version: "+p.name)
+    return runpy.run_path(str(p))["main"].__globals__
+DATA=Path('/System/Volumes/Data')
+VOLUME=@@PRIVATE_VOLUME@@
+def validate_volume(info):
+    require(info.get('FilesystemType')=='apfs' and info.get('MountPoint')==str(DATA) and
+            info.get('VolumeUUID')==VOLUME and info.get('APFSVolumeGroupID')==VOLUME,'wrong APFS data volume')
+def saved_device(rows):
+    pairs=[r[k] for r in rows for k in ('old_id','new_id')]
+    require(all(type(x) is list and len(x)==2 and all(type(t) is int and t>0 for t in x) for x in pairs),'invalid file ID')
+    require(len({x[0] for x in pairs})==1,'mixed mounts in one transaction')
+    require(len({x[1] for x in pairs})==len(pairs),'duplicate file number in transaction')
+    return pairs[0][0]
+AUDIO=EXT/"NMXAudio.kext/Contents/MacOS/NMXAudio"
+AUDIO_SHA="f93562291a2f4b72eaa263ab4cdf14fd50fbb563b75035172f1992611451214d"
+AUDIO_UUID="6AD643E9-1029-54B4-829C-0F2EEC556B16"
+def audio_check(raw):
+    regular(AUDIO)
+    need(sha(AUDIO)==AUDIO_SHA and uuid.UUID(AUDIO_UUID).bytes in raw,"DP audio binary or collection differs")
+    rows=[r.upper() for r in checked(["/usr/sbin/kextstat"],30).splitlines() if "com.nullmoth.NMXAudio (" in r]
+    need(len(rows)==1 and AUDIO_UUID in rows[0],"audio driver not loaded")
+def mount():
+    validate_volume(plistlib.loads(run_checked_bytes_volume()))
+    return DATA.stat().st_dev
+def run_checked_bytes_volume():
+    proc=run(["/usr/sbin/diskutil","info","-plist",DATA],30)
+    need(proc.returncode==0,"cannot identify volume")
+    return proc.stdout
+def previous_chain():
+    private(PRIOR)
+    g=load(PRIOR/"Install-CE8.py",PRIOR_HASH,True)
+    need(g["TX"]==PRIOR and g["KC"]==KC and g["LIVE"]==(RM,FB,FLIP,PAGE,KC),"different CE8 transaction paths")
+    need(g["NEW_FB"]==OLD_FB and g["NEW_RM"]==RM_SHA and g["AUDIO_SHA"]==AUDIO_SHA,"different CE8 payloads")
+    regular(g["JOURNAL"]);regular(PRIOR/"final-path.kc")
+    g["verify_state"](json.loads(g["JOURNAL"].read_bytes()))
+    need(g["verify_disk"]()=="ce8" and sha(KC)==OLD_KC,"not the CE8 installation")
+    need(sha(PRIOR/"final-path.kc")==OLD_KC,"prior collection mismatch")
+    print("CE8_HISTORY_PASS",VOLUME,flush=True)
+def establish_mount(j):
+    # Only for this transaction. Bind the present volume and verify all identities,
+    # archived contents and metadata before mapping old device numbers in memory.
+    global mount_pair
+    need(j.get("volume")==VOLUME and j.get("candidate")==NEW_FB,"wrong CE8.1 transaction")
+    dev=mount()
+    for path in (TX,TX/"slots",BACKUP):
+        protected(path);need(path.stat().st_dev==dev,"transaction volume changed")
+    rows=j["rows"]
+    need(0<len(rows)<=len(TARGETS) and [r["target"] for r in rows]==TARGETS[:len(rows)],"bad targets")
+    saved=saved_device(rows)
+    for i,r in enumerate(rows):
+        p=Path(r["target"]);q=Path(r["slot"])
+        need(q==TX/"slots"/str(i),"journal path changed")
+        regular(p);regular(q)
+        need(identity(DATA/p.relative_to("/"))==identity(p),"live volume path mismatch")
+        a,b=identity(p),identity(q)
+        need(a[0]==b[0]==dev and {a[1],b[1]}=={r["old_id"][1],r["new_id"][1]},"wrong file ID")
+        for y,identifier in ((p,a),(q,b)):
+            side="old" if identifier[1]==r["old_id"][1] else "new"
+            need(tree(y,True)==r[side] and identity(y)==identifier,"changed object "+str(y))
+        backup=BACKUP/r["target"].lstrip("/")
+        regular(backup)
+        need(backup.stat().st_dev==dev and sha(backup)==r["old"]["."]["sha256"],"changed backup")
+    mount_pair=(saved,dev)
+mount_pair=None
+def current_id(pair):
+    if mount_pair is None:return pair
+    need(pair[0]==mount_pair[0],"unexpected historical device")
+    return [mount_pair[1],pair[1]]
+def idle8():
+    need(all(readval("nvrmfb_ce_"+k)==0 for k in ("trial","busy","fault","held")) and readval("nvrmfb_ce15_trial")==0,"CE8 not idle")
+def verify_state(j):
+    need(j["state"]=="applied" and j["pending"] is None and len(j["rows"])==len(LIVE),"incomplete transaction")
+    establish_mount(j)
+    need(all(disk_kind(r)=="new" for r in j["rows"]),"inconsistent transaction")
+    need(sha(TX/"final-path.kc")==sha(KC),"collection changed")
+
+def need(ok,msg):
+    if not ok:raise RuntimeError(msg)
+def now():return datetime.datetime.now().astimezone().isoformat()
+def sha(p):
+    h=hashlib.sha256()
+    with p.open("rb") as f:
+        for b in iter(lambda:f.read(1048576),b""):h.update(b)
+    return h.hexdigest()
+def run(a,t=120):
+    p=subprocess.run([str(x) for x in a],env=ENV,stdin=subprocess.DEVNULL,capture_output=True,timeout=t)
+    return p
+def checked(a,t=120):
+    p=run(a,t);need(p.returncode==0,str(a[0])+": "+(p.stdout+p.stderr).decode(errors="replace")[-3500:])
+    return p.stdout.decode(errors="replace")
+def real(p):
+    need(p.is_absolute() and p.resolve(strict=True)==p,"symlink/alias path: "+str(p))
+def protected(p):
+    real(p);s=p.lstat()
+    need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,"unsafe parent: "+str(p))
+    need(not re.search(r"^\s*\d+:.*\ballow\b",checked(["/bin/ls","-lde",p]),re.M),"parent ACL grants access: "+str(p))
+def private(p):
+    protected(p);need(stat.S_IMODE(p.stat().st_mode)==0o700,"not root-private: "+str(p))
+def syncdir(p):
+    fd=os.open(p,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+def syncfile(p):
+    fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+        if hasattr(fcntl,"F_FULLFSYNC"):fcntl.fcntl(fd,fcntl.F_FULLFSYNC)
+    finally:os.close(fd)
+def nodes(p):
+    s=p.lstat()
+    if stat.S_ISDIR(s.st_mode):
+        yield p
+        for q in sorted(p.iterdir()):yield from nodes(q)
+    else:yield p
+def record(p,meta=False):
+    s=p.lstat();x={"uid":s.st_uid,"gid":s.st_gid,"mode":stat.S_IMODE(s.st_mode),"flags":s.st_flags}
+    if stat.S_ISDIR(s.st_mode):x.update(type="dir")
+    elif stat.S_ISREG(s.st_mode):
+        need(s.st_nlink==1,"hard-linked file: "+str(p))
+        x.update(type="file",sha256=sha(p),size=s.st_size)
+    elif stat.S_ISLNK(s.st_mode):x.update(type="link",target=os.readlink(p))
+    else:raise RuntimeError("special node: "+str(p))
+    if meta:
+        raw=checked(["/bin/ls","-lde",p])
+        x["acl"]=[l.strip() for l in raw.splitlines()[1:] if re.match(r"^\s*\d+:",l)]
+        names=checked(["/usr/bin/xattr","-s",p]).splitlines()
+        x["xattrs"]={n:hashlib.sha256(run_checked_bytes(["/usr/bin/xattr","-s","-p","-x",n,p])).hexdigest() for n in sorted(names)}
+    return x
+def run_checked_bytes(a):
+    p=run(a);need(p.returncode==0,"metadata read failed: "+str(a[-1]));return p.stdout
+def tree(p,meta=False):
+    return {("." if p==q else q.relative_to(p).as_posix()):record(q,meta) for q in nodes(p)}
+def without_flags(t):return {n:{k:v for k,v in v.items() if k!="flags"} for n,v in t.items()}
+def identity(p):
+    s=p.lstat();return [s.st_dev,s.st_ino]
+def durable_tree(p):
+    for q in reversed(list(nodes(p))):
+        if q.is_symlink():continue
+        if q.is_dir():syncdir(q)
+        else:syncfile(q)
+    syncdir(p.parent)
+def writej(j):
+    temp=TX/"journal.json.tmp"
+    # A previous interruption can leave a partial temp; never use it as a journal.
+    if temp.exists():
+        need(temp.is_file() and not temp.is_symlink() and temp.stat().st_uid==0,"unsafe journal temp")
+        temp.unlink()
+    with temp.open("x") as f:
+        json.dump(j,f,indent=2,ensure_ascii=False);f.write("\n");f.flush();os.fsync(f.fileno())
+        if hasattr(fcntl,"F_FULLFSYNC"):fcntl.fcntl(f.fileno(),fcntl.F_FULLFSYNC)
+    os.replace(temp,JOURNAL);syncdir(TX)
+def phase(j,s):
+    j["state"]=s;j["updated"]=now();writej(j)
+def entries(kc):
+    text=checked(["/usr/bin/kmutil","inspect","-a","x86_64","-A",kc],60)
+    d={}
+    for l in text.splitlines():
+        a=l.split("\t")
+        if len(a)>=3 and re.fullmatch(r"[A-Za-z0-9_.-]+",a[0]):d[a[0]]={"version":a[1],"path":a[2]}
+    need(bool(d),"no collection IDs")
+    return d,text
+def verify_entries(old,new):
+    need(set(old)==set(new),"KC bundle set differs: "+str(sorted(set(old)^set(new))))
+    need(new.get("com.nullmoth.NMXAudio")==dict(version="1.0.0",path=str(EXT/"NMXAudio.kext")),"audio entry mismatch")
+    for k,v in old.items():
+        if k in GPU_IDS:
+            need(new[k]["version"]=="3.4.1" and new[k]["path"]==str(EXT/(k.split(".")[-1]+".kext")),"wrong GPU path/version: "+k)
+        else:need(new[k]==v,"non-GPU collection record changed: "+k)
+def swap(left,right,li,ri):
+    # Darwin SDK stdio.h: RENAME_SWAP == 0x00000002; same-volume exchange.
+    need(li[0]==ri[0],"cross-device exchange")
+    a=os.open(left.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    b=os.open(right.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        for fd,name,id_ in [(a,left.name,li),(b,right.name,ri)]:
+            s=os.stat(name,dir_fd=fd,follow_symlinks=False)
+            need([s.st_dev,s.st_ino]==id_,"inode changed before swap")
+        fn=ctypes.CDLL("/usr/lib/libSystem.B.dylib",use_errno=True).renameatx_np
+        fn.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint];fn.restype=ctypes.c_int
+        if fn(a,os.fsencode(left.name),b,os.fsencode(right.name),2):
+            e=ctypes.get_errno();raise OSError(e,os.strerror(e),str(left))
+        os.fsync(a);os.fsync(b)
+    finally:os.close(a);os.close(b)
+def prepare_object(index,target,source=None):
+    live=Path(target);real(live);protected(live.parent)
+    slot=TX/"slots"/str(index)
+    need(not slot.exists(),"slot already exists")
+    old=tree(live,True)
+    need(without_flags(old)==without_flags(tree(BACKUP/target.lstrip("/"),True)),"live vs backup metadata changed: "+target)
+    if target in CACHE_TARGETS:
+        slot.mkdir(mode=0o755)
+    elif target==str(ROOT/"driver-version"):
+        slot.write_text("3.4.1\n")
+    else:
+        need(source is not None,"missing source")
+        checked(["/usr/bin/ditto","--rsrc","--extattr","--acl",source,slot],180)
+    if target in [str(ROOT/"kexts/15"),str(ROOT/"kexts/26")]:
+        (slot/"SHA256SUMS").write_text("".join(sha(f)+"  "+f.relative_to(slot).as_posix()+"\n" for f in sorted(slot.rglob("*")) if f.is_file()))
+    # The protected original is never changed. New private files inherit its
+    # file flags where applicable (including restricted); fail if unsupported.
+    for p in reversed(list(nodes(slot))):
+        need(not p.is_symlink(),"unexpected link in replaceable object")
+        n="." if p==slot else p.relative_to(slot).as_posix()
+        info=old.get(n)
+        own=(info["uid"],info["gid"]) if info else (0,0)
+        os.chown(p,*own,follow_symlinks=False)
+        mode=info["mode"] if info else (stat.S_IMODE(p.stat().st_mode)&0o755)
+        os.chmod(p,mode)
+        flags=info["flags"] if info else (0x80000 if old["."]["flags"]&0x80000 else 0)
+        if p.lstat().st_flags!=flags:os.chflags(p,flags,follow_symlinks=False)
+        need(p.lstat().st_flags==flags,"new object flags not preserved: "+str(p))
+    new=tree(slot,True)
+    # Require source payload bytes unchanged after ownership/flag operations.
+    if source is not None:
+        src=tree(source)
+        for n,v in src.items():
+            if v["type"]=="file":need(new[n]["sha256"]==v["sha256"],"candidate copy mismatch: "+target+"/"+n)
+    durable_tree(slot)
+    return {"target":target,"slot":str(slot),"old_id":identity(live),"new_id":identity(slot),"old":old,"new":new}
+def disk_kind(row):
+    a,b=Path(row["target"]),Path(row["slot"])
+    i,j=identity(a),identity(b)
+    if i==current_id(row["old_id"]) and j==current_id(row["new_id"]):return "old"
+    if i==current_id(row["new_id"]) and j==current_id(row["old_id"]):return "new"
+    return "unknown"
+def verify_original(row,kind):
+    orig=Path(row["target"] if kind=="old" else row["slot"])
+    need(tree(orig,True)==row["old"],"original object changed: "+str(orig))
+def exchange(row,forward=True):
+    kind=disk_kind(row)
+    need(kind==("old" if forward else "new"),"unexpected disk state: "+row["target"])
+    verify_original(row,kind)
+    a,b=Path(row["target"]),Path(row["slot"])
+    newloc=b if forward else a
+    if forward or row["target"] not in CACHE_TARGETS:
+        need(tree(newloc,True)==row["new"],"candidate object changed: "+str(newloc))
+    swap(a,b,current_id(row["old_id"] if forward else row["new_id"]),current_id(row["new_id"] if forward else row["old_id"]))
+    need(disk_kind(row)==("new" if forward else "old"),"post-swap identity mismatch")
+    verify_original(row,"new" if forward else "old")
+def restore(j):
+    rows=j.get("rows",[])
+    need(rows,"no prepared objects")
+    targets=[r["target"] for r in rows]
+    need(targets==TARGETS[:len(targets)] and len(targets)<=len(TARGETS),"journal targets invalid")
+    # Verify every original and state before beginning rollback.
+    for i,r in enumerate(rows):
+        need(r["slot"]==str(TX/"slots"/str(i)),"journal slot invalid")
+        kind=disk_kind(r);need(kind in ("old","new"),"unknown disk state: "+r["target"])
+        verify_original(r,kind)
+        if kind=="new" and r["target"] not in CACHE_TARGETS:
+            need(tree(Path(r["target"]),True)==r["new"],"unknown installed candidate: "+r["target"])
+    phase(j,"restoring")
+    for r in reversed(rows):
+        if disk_kind(r)=="new":
+            j["pending"]=r["target"];writej(j)
+            exchange(r,False)
+            print("RESTORED",r["target"],flush=True)
+    need(all(disk_kind(r)=="old" for r in rows),"not all originals restored")
+    need(sha(KC)==OLD_KC and sha(FB)==OLD_FB and FLIP.read_bytes()==OLD_JOB and PAGE.read_bytes()==OLD_PAGE and sha(RM)==RM_SHA,"baseline hash not restored")
+    j["pending"]=None;phase(j,"restored")
+    print("RESTORE_PASS",str(TX),"reboot manually after saving work",flush=True)
+def build_kc(old,repo=EXT,work=TX):
+    # The trial collection can only be inspected. Build the installed KC separately from live paths.
+    cmd=["/usr/bin/kmutil","create","-n","aux","--volume-root","/","--allow-missing-kdk",
+         "-B","/System/Library/KernelCollections/BootKernelExtensions.kc",
+         "-S","/System/Library/KernelCollections/SystemKernelExtensions.kc","--repository",repo]
+    if Path("/System/Library/Kernels/kernel").is_file():cmd+=["--kernel","/System/Library/Kernels/kernel"]
+    for p in sorted(repo.glob("*.kext")):cmd+=["-p",p]
+    trial=repo!=EXT
+    need((trial and work!=TX) or (not trial and work==TX),"incorrect build destination")
+    result=work/("trial.kc" if trial else "final-path.kc")
+    cmd+=["-p",OTHER,"-A",result]
+    p=run(cmd,240);(work/"kmutil-create.log").write_bytes(p.stdout+p.stderr)
+    need(p.returncode==0,("trial" if trial else "live-path")+" KC failed: "+(p.stdout+p.stderr).decode(errors="replace")[-2600:])
+    new,text=entries(result)
+    if trial:
+        for k,item in new.items():
+            if item["path"]==str(OTHER):continue
+            path=Path(item["path"])
+            need(path.parent==repo,"unexpected trial path: "+str(path))
+            item["path"]=str(EXT/path.name)
+    verify_entries(old,new)
+    (work/"kc-inspect.txt").write_text(text)
+    raw=result.read_bytes()
+    audio_check(raw)
+    need(uuid.UUID(NEW_ID).bytes in raw and uuid.UUID(OLD_ID).bytes not in raw,"incorrect framebuffer UUID in KC")
+    need(uuid.UUID(NEW_RM_ID).bytes in raw and uuid.UUID(OLD_RM_ID).bytes in raw and sha(RM)==RM_SHA,"incorrect NVRM UUID in KC")
+    need(sha(KC)==OLD_KC,"live KC changed before publication")
+    return result
+
+def trial_build(old,data):
+    with tempfile.TemporaryDirectory(prefix="r9000p-ce81-stage-",dir=WORK) as tmp:
+        work=Path(tmp);private(work)
+        repo=work/"test-repository";repo.mkdir(mode=0o700)
+        for k in sorted(EXT.glob("*.kext")):
+            protected(k)
+            shutil.copytree(k,repo/k.name,symlinks=True)
+        f=repo/FB.relative_to(EXT)
+        real(f)
+        need(f.stat().st_uid==0 and f.stat().st_nlink==1 and sha(f)==OLD_FB,"unexpected staged framebuffer")
+        f.write_bytes(data)
+        need(sha(f)==NEW_FB,"CE8.1 payload mismatch")
+        r=repo/RM.relative_to(EXT)
+        real(r)
+        need(r.stat().st_uid==0 and r.stat().st_nlink==1 and sha(r)==RM_SHA,"unexpected staged RM")
+        verify_rm(r,NEW_RM)
+        trial=build_kc(old,repo,work)
+        need(trial.parent==work and sha(RM)==RM_SHA and sha(FB)==OLD_FB and FLIP.read_bytes()==OLD_JOB and PAGE.read_bytes()==OLD_PAGE,"live baseline changed during trial")
+        print("TRIAL_KC_PASS",len(old),"entries",NEW_ID,flush=True)
+@contextmanager
+def lock():
+    f=os.open(WORK/"r9000p-dp.lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    try:
+        st=os.fstat(f);need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1 and stat.S_IMODE(st.st_mode)==0o600,"unsafe lock")
+        fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        need(not (ROOT/"install.lock").exists(),"official installer guard exists")
+        yield
+    finally:os.close(f)
+def stop(sig,frame):raise InterruptedError("interrupted signal "+str(sig))
+
+def verify_rm(binary,expected):
+    need(sha(binary)==expected,"NVRM binary hash changed")
+    bundle=binary.parent.parent.parent
+    need(sha(bundle/"Contents/Info.plist")=="f9fcc701459e1b7bf9304f89822dcc758606938ffdda70ab302f1c3168b58e94","NVRM Info drift")
+    need(sha(bundle/"Contents/_CodeSignature/CodeResources")=="6686de10a28a2fe11b36cbb86dcbacc827cfc4ea116b4dabf1845e5aee629e9b","NVRM signature resources changed")
+    checked(["/usr/bin/codesign","--verify","--strict",bundle])
+def loaded():
+    out=checked(["/usr/sbin/kextstat"],30)
+    def find(name):
+        rows=[line for line in out.splitlines() if "com.nullmoth."+name+" (" in line]
+        need(len(rows)==1,"unexpected loaded "+name)
+        return rows[0].upper()
+    rm,fb=find("NVRM"),find("NVRMFB")
+    if NEW_RM_ID in rm and NEW_ID in fb:return "ce81"
+    if OLD_RM_ID in rm and OLD_ID in fb:return "ce8"
+    raise RuntimeError("mixed or unknown loaded driver pair")
+def verify_disk():
+    mount();audio_check(KC.read_bytes())
+    need(sha(FB)==NEW_FB and FLIP.read_bytes()==NEW_JOB and PAGE.read_bytes()==NEW_PAGE,"candidate FB/job mismatch")
+    verify_rm(RM,NEW_RM)
+    need(sha(INFO)=="916e48256a02f54c197cefcfbfce3ed5daacf58199303347f1e6dd783fb34961","framebuffer metadata mismatch")
+    for f in (RM,*LIVE):
+        real(f)
+        need(f.stat().st_uid==0 and not f.stat().st_mode&0o022,"unexpected metadata")
+    checked(["/usr/bin/plutil","-lint",FLIP,PAGE])
+    raw=KC.read_bytes()
+    need(all(uuid.UUID(s).bytes in raw for s in (NEW_RM_ID,NEW_ID)) and
+         uuid.UUID(OLD_ID).bytes not in raw and uuid.UUID(OLD_RM_ID).bytes in raw,"collection driver pair mismatch")
+    c,_=entries(KC);verify_entries(c,c)
+    need(len(c)==8 and GPU_IDS.issubset(c),"collection entries changed")
+    active=loaded()
+    if active=="ce81":check_nodes()
+    print("CE_DISK_PASS",NEW_RM_ID,NEW_ID,sha(KC),"loaded",active,flush=True)
+    return active
+CE_NAMES=('nvrmfb_ce11730944_api', 'nvrmfb_ce11730944_attempts', 'nvrmfb_ce11730944_checked', 'nvrmfb_ce11730944_clear_us', 'nvrmfb_ce11730944_desc', 'nvrmfb_ce11730944_device', 'nvrmfb_ce11730944_extent', 'nvrmfb_ce11730944_fallback_us', 'nvrmfb_ce11730944_gate_us', 'nvrmfb_ce11730944_grants', 'nvrmfb_ce11730944_inspected', 'nvrmfb_ce11730944_last_skip', 'nvrmfb_ce11730944_late_check', 'nvrmfb_ce11730944_late_cut', 'nvrmfb_ce11730944_late_hit', 'nvrmfb_ce11730944_ok', 'nvrmfb_ce11730944_other', 'nvrmfb_ce11730944_prefix', 'nvrmfb_ce11730944_prefix_us', 'nvrmfb_ce11730944_probe_us', 'nvrmfb_ce11730944_queue', 'nvrmfb_ce11730944_reason', 'nvrmfb_ce11730944_recheck', 'nvrmfb_ce11730944_recovered', 'nvrmfb_ce11730944_skip', 'nvrmfb_ce11730944_total_us', 'nvrmfb_ce11730944_trial', 'nvrmfb_ce11730944_us', 'nvrmfb_ce11730944_verified', 'nvrmfb_ce15_api', 'nvrmfb_ce15_attempts', 'nvrmfb_ce15_checked', 'nvrmfb_ce15_clear_us', 'nvrmfb_ce15_desc', 'nvrmfb_ce15_device', 'nvrmfb_ce15_extent', 'nvrmfb_ce15_fallback_us', 'nvrmfb_ce15_gate_us', 'nvrmfb_ce15_grants', 'nvrmfb_ce15_inspected', 'nvrmfb_ce15_last_skip', 'nvrmfb_ce15_late_check', 'nvrmfb_ce15_late_cut', 'nvrmfb_ce15_late_hit', 'nvrmfb_ce15_ok', 'nvrmfb_ce15_other', 'nvrmfb_ce15_prefix', 'nvrmfb_ce15_prefix_us', 'nvrmfb_ce15_probe_us', 'nvrmfb_ce15_queue', 'nvrmfb_ce15_reason', 'nvrmfb_ce15_recheck', 'nvrmfb_ce15_recovered', 'nvrmfb_ce15_skip', 'nvrmfb_ce15_total_us', 'nvrmfb_ce15_trial', 'nvrmfb_ce15_us', 'nvrmfb_ce15_verified', 'nvrmfb_ce28508160_api', 'nvrmfb_ce28508160_attempts', 'nvrmfb_ce28508160_checked', 'nvrmfb_ce28508160_clear_us', 'nvrmfb_ce28508160_desc', 'nvrmfb_ce28508160_device', 'nvrmfb_ce28508160_extent', 'nvrmfb_ce28508160_fallback_us', 'nvrmfb_ce28508160_gate_us', 'nvrmfb_ce28508160_grants', 'nvrmfb_ce28508160_inspected', 'nvrmfb_ce28508160_last_skip', 'nvrmfb_ce28508160_late_check', 'nvrmfb_ce28508160_late_cut', 'nvrmfb_ce28508160_late_hit', 'nvrmfb_ce28508160_ok', 'nvrmfb_ce28508160_other', 'nvrmfb_ce28508160_prefix', 'nvrmfb_ce28508160_prefix_us', 'nvrmfb_ce28508160_probe_us', 'nvrmfb_ce28508160_queue', 'nvrmfb_ce28508160_reason', 'nvrmfb_ce28508160_recheck', 'nvrmfb_ce28508160_recovered', 'nvrmfb_ce28508160_skip', 'nvrmfb_ce28508160_total_us', 'nvrmfb_ce28508160_trial', 'nvrmfb_ce28508160_us', 'nvrmfb_ce28508160_verified', 'nvrmfb_ce7405568_api', 'nvrmfb_ce7405568_attempts', 'nvrmfb_ce7405568_checked', 'nvrmfb_ce7405568_clear_us', 'nvrmfb_ce7405568_desc', 'nvrmfb_ce7405568_device', 'nvrmfb_ce7405568_extent', 'nvrmfb_ce7405568_fallback_us', 'nvrmfb_ce7405568_gate_us', 'nvrmfb_ce7405568_grants', 'nvrmfb_ce7405568_inspected', 'nvrmfb_ce7405568_last_skip', 'nvrmfb_ce7405568_late_check', 'nvrmfb_ce7405568_late_cut', 'nvrmfb_ce7405568_late_hit', 'nvrmfb_ce7405568_ok', 'nvrmfb_ce7405568_other', 'nvrmfb_ce7405568_prefix', 'nvrmfb_ce7405568_prefix_us', 'nvrmfb_ce7405568_probe_us', 'nvrmfb_ce7405568_queue', 'nvrmfb_ce7405568_reason', 'nvrmfb_ce7405568_recheck', 'nvrmfb_ce7405568_recovered', 'nvrmfb_ce7405568_skip', 'nvrmfb_ce7405568_total_us', 'nvrmfb_ce7405568_trial', 'nvrmfb_ce7405568_us', 'nvrmfb_ce7405568_verified', 'nvrmfb_ce7864320_api', 'nvrmfb_ce7864320_attempts', 'nvrmfb_ce7864320_checked', 'nvrmfb_ce7864320_clear_us', 'nvrmfb_ce7864320_desc', 'nvrmfb_ce7864320_device', 'nvrmfb_ce7864320_extent', 'nvrmfb_ce7864320_fallback_us', 'nvrmfb_ce7864320_gate_us', 'nvrmfb_ce7864320_grants', 'nvrmfb_ce7864320_inspected', 'nvrmfb_ce7864320_last_skip', 'nvrmfb_ce7864320_late_check', 'nvrmfb_ce7864320_late_cut', 'nvrmfb_ce7864320_late_hit', 'nvrmfb_ce7864320_ok', 'nvrmfb_ce7864320_other', 'nvrmfb_ce7864320_prefix', 'nvrmfb_ce7864320_prefix_us', 'nvrmfb_ce7864320_probe_us', 'nvrmfb_ce7864320_queue', 'nvrmfb_ce7864320_reason', 'nvrmfb_ce7864320_recheck', 'nvrmfb_ce7864320_recovered', 'nvrmfb_ce7864320_skip', 'nvrmfb_ce7864320_total_us', 'nvrmfb_ce7864320_trial', 'nvrmfb_ce7864320_us', 'nvrmfb_ce7864320_verified', 'nvrmfb_ce_api', 'nvrmfb_ce_attempts', 'nvrmfb_ce_busy', 'nvrmfb_ce_checked', 'nvrmfb_ce_desc', 'nvrmfb_ce_device', 'nvrmfb_ce_extent', 'nvrmfb_ce_fallback_us', 'nvrmfb_ce_fault', 'nvrmfb_ce_held', 'nvrmfb_ce_inspected', 'nvrmfb_ce_last_skip', 'nvrmfb_ce_late_check', 'nvrmfb_ce_late_cut', 'nvrmfb_ce_late_hit', 'nvrmfb_ce_ok', 'nvrmfb_ce_other', 'nvrmfb_ce_prefix', 'nvrmfb_ce_prefix_us', 'nvrmfb_ce_probe_us', 'nvrmfb_ce_queue', 'nvrmfb_ce_reason', 'nvrmfb_ce_recheck', 'nvrmfb_ce_recovered', 'nvrmfb_ce_skip', 'nvrmfb_ce_trial', 'nvrmfb_ce_us', 'nvrmfb_ce_verified')
+def check_nodes():
+    vals=checked(["/usr/sbin/sysctl","-n"]+["debug."+k for k in CE_NAMES],30).splitlines()
+    need(len(vals)==len(CE_NAMES) and all(x.strip().lstrip("-").isdigit() for x in vals),"incomplete runtime CE registration")
+    print("CE81_NODES_PASS",len(vals),"readable",flush=True)
+def readval(k):
+    return int(checked(["/usr/sbin/sysctl","-n","debug."+k],30).strip())
+SIZES={"":(30670848,31457280),"-small":(15794176,16777216),"-7405568":(7405568,8388608),"-7864320":(7864320,8388608),"-11730944":(11730944,12582912),"-28508160":(28508160,29360128)}
+def prefix(k):return "nvrmfb_ce"+("15" if k=="-small" else k[1:])+"_"
+def select_size(k):
+    global SELECT,LOGICAL,CAPACITIES
+    SELECT=k
+    CAPACITIES=SIZES[k]
+    LOGICAL=CAPACITIES[0]
+select_size("")
+def ceval(k):
+    return readval(prefix("" if k in ("busy","fault","held") else SELECT)+k)
+def setce(value):
+    checked(["/usr/sbin/sysctl","-w","debug."+prefix(SELECT)+"trial="+str(value)],45)
+def idle81():
+    need(not any(readval(prefix(k)+"trial") for k in SIZES) and not any(ceval(k) for k in ("busy","fault","held")),"CE8.1 active or held")
+REASONS={25:"capacity changed since inspection",0:"not reached",1:"framebuffer mapping or owner",2:"RM bridge",3:"power admission",4:"adapter or client",5:"KMS handle, logical size or VRAM type",6:"GPU state",7:"API lock busy",8:"GPU lock busy",10:"CE unavailable",11:"CE paused",12:"client lookup",13:"memory lookup",14:"GPU or aperture",15:"descriptor length mismatch",16:"channel",17:"non-contiguous",18:"sequence rollover",19:"previous work pending",20:"ring busy",21:"ready for private test",22:"submission uncertain",23:"completion unconfirmed",24:"CE complete"}
+def snapshot():
+    return {k:ceval(k) for k in "trial fault held busy inspected attempts reason desc verified checked probe_us".split()}
+def diagnostics():
+    v=snapshot()
+    print("CE81_STATE",LOGICAL,json.dumps(v,sort_keys=True),REASONS.get(v['reason'],'unknown'),flush=True)
+    return v
+def inspect_only():
+    need(verify_disk()=="ce81","reboot into CE8.1 first")
+    need(readval("nvrmfb_flip_latch")==2,"expected latch mode 2")
+    a=diagnostics()
+    need(not any(a[k] for k in ('trial','fault','held','busy')),"not idle or already blocked")
+    print("CE81_INSPECT",LOGICAL,"one private allocation, no GPU clear command",flush=True)
+    try:
+        setce(3)
+    finally:
+        z=diagnostics()
+    need(z['attempts']==a['attempts']+1 and z['reason']==21 and z['desc'] in CAPACITIES and z['inspected']==1 and
+         not any(z[k] for k in ('fault','held','trial','busy','checked','verified')),"inspection unavailable, leave CPU active")
+    print("CE81_INSPECT_PASS logical="+str(LOGICAL)+" capacity="+str(z["desc"])+" CPU active for this size")
+
+def enable():
+    need(verify_disk()=="ce81","requires manual reboot into matching CE pair")
+    need(readval("nvrmfb_flip_latch")==2,"expected latch mode 2")
+    need(ceval('fault')==0 and ceval('held')==0,"trial blocked, do not retry")
+    if ceval('trial')==2:
+        need(ceval('verified')==1 and ceval('checked')==LOGICAL,"invalid current state")
+        print("CE_ALREADY_ON");return
+    need(ceval("trial")==0,"unexpected mode")
+    need(ceval("inspected")==1 and ceval("desc") in CAPACITIES and ceval("reason")==21 and not ceval("busy"),"requires a successful CE8.1 inspection since last sleep")
+    capacity=ceval("desc")
+    prior=ceval("attempts")
+    keys=['nvrmfb_flip_latch_late','nvrmfb_flip_latch_timeouts','nvaccel_surface_gpu_timeouts','nvrmfb_vram_refused_rm']
+    snap=lambda:[readval(k) for k in keys]
+    before=snap()
+    try:
+        print('CE_PRIVATE_TEST',LOGICAL,'bytes, CPU active for this size',flush=True)
+        setce(1)
+        need(ceval("attempts")==prior+1 and ceval("reason")==24 and ceval("desc")==capacity and not ceval("inspected"),"incomplete or repeated private test")
+        need(ceval('trial')==0 and ceval('verified')==1 and ceval('checked')==LOGICAL,"no complete proof")
+        us=ceval('probe_us')
+        need(0<us<=8000 and not ceval('fault') and not ceval('held'),"slow or failed CE probe")
+        need(snap()==before,"system counters changed, leave CPU mode active")
+        print('CE_TEST_PASS checked='+str(LOGICAL)+' probe_us='+str(us),flush=True)
+        setce(2)
+        need(ceval('trial')==2 and ceval('verified')==1 and not ceval('fault'),"mode did not latch")
+    except BaseException:
+        setce(0)
+        diagnostics()
+        raise
+    print("CE_ENABLED_"+str(LOGICAL)+" session only",flush=True)
+
+def baseline():
+    mount();audio_check(KC.read_bytes())
+    need(checked(["/usr/bin/sw_vers","-buildVersion"]).strip()=="25G342","OS build changed")
+    need(checked(["/usr/bin/uname","-m"]).strip()=="x86_64","architecture changed")
+    for q in (ROOT,EXT,KC.parent,FB.parent,FB.parent.parent,FB.parent.parent.parent):protected(q)
+    for d in (FLIP.parent,RM.parent,RM.parent.parent,RM.parent.parent.parent):protected(d)
+    for q in (FB,INFO,KC,FLIP,PAGE,RM):
+        real(q); need(q.stat().st_uid==0 and not q.stat().st_mode & 0o022,"unexpected ownership or permissions")
+    need(sha(INFO)=="916e48256a02f54c197cefcfbfce3ed5daacf58199303347f1e6dd783fb34961","plist mismatch")
+    need(sha(FB)==OLD_FB and sha(KC)==OLD_KC,"expected verified CE8 build and KC")
+    verify_rm(RM,RM_SHA)
+    need(loaded()=="ce8","unexpected running pair")
+    need(OLD_RM_ID==NEW_RM_ID and RM_SHA==NEW_RM and uuid.UUID(OLD_RM_ID).bytes in KC.read_bytes(),"original RM mismatch")
+    need(FLIP.read_bytes()==OLD_JOB and PAGE.read_bytes()==OLD_PAGE and stat.S_IMODE(FLIP.stat().st_mode)==0o644 and FLIP.stat().st_gid==0,"mode 2 task changed")
+    need(PAGE.stat().st_nlink==1 and stat.S_IMODE(PAGE.stat().st_mode)==0o644 and PAGE.stat().st_gid==0,"pageoff metadata drift")
+    need(hashlib.sha256(OLD_PAGE).hexdigest()=="28428ec22271d3ba2c111936ef05259659659b6d1f7146e5cb07ddb515eacd8b","pageoff baseline drift")
+    need(OLD_PAGE.count(OLD_ID.encode())==OLD_PAGE.count(OLD_FB.encode())==1 and OLD_PAGE.count(OLD_RM_ID.encode())==OLD_PAGE.count(RM_SHA.encode())==1 and NEW_PAGE==OLD_PAGE.replace(OLD_ID.encode(),NEW_ID.encode()).replace(OLD_FB.encode(),NEW_FB.encode()).replace(OLD_RM_ID.encode(),NEW_RM_ID.encode()).replace(RM_SHA.encode(),NEW_RM.encode()),"invalid pageoff repin")
+    need(NEW_JOB==OLD_JOB.replace(OLD_FB.encode(),NEW_FB.encode()) and OLD_JOB.count(OLD_FB.encode())==1,"invalid job update")
+    need(uuid.UUID(OLD_ID).bytes in KC.read_bytes() and uuid.UUID(OLD_ID).bytes in FB.read_bytes(),"original UUID missing")
+    need(uuid.UUID(NEW_ID).bytes not in KC.read_bytes(),"unexpected candidate already in KC")
+    payload=zlib.decompress(base64.b64decode(PAYLOAD,validate=True))
+    need(hashlib.sha256(payload).hexdigest()==NEW_FB and uuid.UUID(NEW_ID).bytes in payload,"candidate mismatch")
+    need(shutil.disk_usage(ROOT).free > 1<<30,"insufficient space")
+    old,_=entries(KC);verify_entries(old,old)
+    need(len(old)==8 and GPU_IDS.issubset(old),"unexpected auxiliary kext set")
+    print("BASELINE_PASS",len(old),"entries",NEW_ID,flush=True)
+    return old,payload
+def main():
+    need(len(sys.argv)==2,"expected one command")
+    arg=sys.argv[1]
+    verbs={v+k:(v,k) for v in ("--enable","--probe","--disable") for k in SIZES}
+    if arg=="--check":baseline();return 0
+    if arg=="--verify":verify_disk();return 0
+    need(arg in verbs or arg in ("--trial","--apply","--status","--restore"),"unknown command")
+    need(os.geteuid()==0,"administrator required")
+    os.umask(0o077);protected(ROOT)
+    with lock():
+        if arg in verbs:
+            op,k=verbs[arg];select_size(k)
+            need(loaded()=="ce81","must be running CE8.1")
+            if op=="--disable":
+                setce(0)
+                if k:need(not ceval("trial"),"still enabled")
+                else:idle81()
+                print("CE_DISABLED",LOGICAL if k else "all")
+                return 0
+            private(TX);regular(JOURNAL)
+            j=json.loads(JOURNAL.read_text())
+            verify_state(j)
+            need(readval("nvaccel_pageoff_unlocked_wait")==1 and readval("nvaccel_swdiag_on")==1,"expected pageoff and timing")
+            if op=="--probe":inspect_only()
+            else:enable()
+            return 0
+        if arg in ("--status","--restore"):
+            private(TX);regular(JOURNAL)
+            j=json.loads(JOURNAL.read_text())
+            establish_mount(j)
+            if arg=="--status":
+                print(j["state"],[disk_kind(r) for r in j["rows"]]);return 0
+            audio_check(KC.read_bytes())
+            if loaded()=="ce81":
+                setce(0)
+                idle81()
+            else:idle8()
+            restore(j);return 0
+        need(not TX.exists(),"existing transaction, use --status")
+        old,data=baseline()
+        previous_chain()
+        trial_build(old,data)
+        baseline()
+        previous_chain()
+        if arg=="--trial":
+            print("TRIAL_ONLY_PASS no changes to live settings or files");return 0
+        idle8()
+        TX.mkdir(mode=0o700);private(TX)
+        (TX/"slots").mkdir(mode=0o700)
+        (TX/"candidate").write_bytes(data)
+        (TX/"pageoff.plist").write_bytes(NEW_PAGE)
+        checked(["/usr/bin/plutil","-lint",TX/"pageoff.plist"])
+        syncfile(TX/"pageoff.plist")
+        need((TX/"pageoff.plist").read_bytes()==NEW_PAGE,"pageoff staging mismatch")
+        (TX/"job.plist").write_bytes(NEW_JOB)
+        checked(["/usr/bin/plutil","-lint",TX/"job.plist"])
+        syncfile(TX/"candidate");syncfile(TX/"job.plist")
+        need(sha(TX/"candidate")==NEW_FB,"staging mismatch")
+        script=TX/"Install-CE81.py";script.write_bytes(Path(__file__).read_bytes());syncfile(script)
+        j={"candidate":NEW_FB,"rows":[],"pending":None,"volume":VOLUME}
+        phase(j,"preparing")
+        try:
+            for q in LIVE:
+                dest=BACKUP/str(q).lstrip("/")
+                dest.parent.mkdir(parents=True,exist_ok=True)
+                checked(["/usr/bin/ditto","--rsrc","--extattr","--acl",q,dest])
+                need(sha(dest)==sha(q),"backup mismatch");syncfile(dest)
+            baseline()
+            idle8()
+            for idx,q in enumerate(LIVE):
+                src=build_kc(old) if q==KC else TX/{FB:"candidate",FLIP:"job.plist",PAGE:"pageoff.plist"}[q]
+                if q==KC:
+                    raw=src.read_bytes()
+                    need(uuid.UUID(NEW_ID).bytes in raw and uuid.UUID(OLD_ID).bytes not in raw,"wrong framebuffer in KC")
+                r=prepare_object(idx,str(q),src)
+                j["rows"].append(r);j["pending"]=str(q);phase(j,"applying")
+                exchange(r)
+                print("SWAPPED",q,flush=True)
+            need(sha(RM)==NEW_RM and sha(FB)==NEW_FB and sha(KC)==sha(TX/"final-path.kc"),"live hash mismatch")
+            need(sha(RM)==NEW_RM and FLIP.read_bytes()==NEW_JOB and PAGE.read_bytes()==NEW_PAGE,"NVRM or saved startup tasks changed")
+            verify_disk()
+            checked(["/usr/bin/plutil","-lint",FLIP])
+            verify_entries(old,entries(KC)[0])
+            j["pending"]=None;phase(j,"applied")
+            print("APPLY_PASS",NEW_ID,"manual restart required",flush=True)
+        except BaseException:
+            for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):signal.signal(sig,signal.SIG_IGN)
+            try:
+                if any(disk_kind(r)!="old" for r in j["rows"]):restore(j)
+                else:phase(j,"failed-before-swap");print("LIVE_NOT_CHANGED")
+            except BaseException:
+                print("RECOVERY_REQUIRED - DO NOT REBOOT",TX,file=sys.stderr);raise
+            raise
+    return 0
+PAYLOAD=@@PRIVATE_PAYLOAD@@
+if __name__=="__main__":
+    for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):signal.signal(sig,stop)
+    try:sys.exit(main())
+    except Exception as e:
+        msg="REFUSED - DO NOT REBOOT" if sys.argv[1:] in (["--apply"],["--restore"]) else "STOP"
+        print(msg,str(e),file=sys.stderr,flush=True);sys.exit(1)

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>local.r9000p.pageoff-wait</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>set -efu
+export LC_ALL=C
+[ "$(/usr/bin/sw_vers -buildVersion)" = 25G342 ] || exit 0
+n=0
+while [ "$n" -lt 45 ]; do
+  v=$(/usr/sbin/sysctl -n debug.nvaccel_pageoff_unlocked_wait 2&gt;/dev/null || :)
+  case "$v" in 0) break ;; "") n=$((n+1)); /bin/sleep 2 ;; *) exit 0 ;; esac
+done
+[ "$v" = 0 ] || exit 0
+loaded=$(/usr/sbin/kextstat 2&gt;/dev/null) || exit 0
+[ "$(/sbin/sha256 -q /Library/Extensions/NVRM.kext/Contents/MacOS/NVRM)" = b50b54191e2ba01234ab889a0e8e0e16dfd7cfc7581ee2e5befe21866c18c4e5 ] || exit 0
+[ "$(printf '%s\n' "$loaded" | /usr/bin/awk '$6=="com.nullmoth.NVRM" {print toupper($8)}')" = 226E673F-CB16-3E37-95B6-A48A07485A52 ] || exit 0
+[ "$(/sbin/sha256 -q /Library/Extensions/NVRMFB.kext/Contents/MacOS/NVRMFB)" = f613038b617eced85924588b8435bc2e8d85d3bb058a65a43def3c3b7782c96a ] || exit 0
+[ "$(printf '%s\n' "$loaded" | /usr/bin/awk '$6=="com.nullmoth.NVRMFB" {print toupper($8)}')" = D19D4D51-4BB0-38E7-9346-9BD1A6C45C30 ] || exit 0
+[ "$(/sbin/sha256 -q /Library/Extensions/NVAccel.kext/Contents/MacOS/NVAccel)" = f025cedb7382ae86ba185743fb982b67e16d107f4ab56eb57bab4c42edf53805 ] || exit 0
+[ "$(printf '%s\n' "$loaded" | /usr/bin/awk '$6=="com.nullmoth.NVAccel" {print toupper($8)}')" = B585C223-11E8-39CF-B0C6-0C188F9B1F62 ] || exit 0
+[ "$(/usr/sbin/sysctl -n debug.nvaccel_pageoff_unlocked_wait)" = 0 ] || exit 0
+/usr/sbin/sysctl -w debug.nvaccel_pageoff_unlocked_wait=1 &gt;/dev/null
+[ "$(/usr/sbin/sysctl -n debug.nvaccel_pageoff_unlocked_wait)" = 1 ]
+</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>

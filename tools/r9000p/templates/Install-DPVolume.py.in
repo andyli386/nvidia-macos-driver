@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""R9000P CE7, HDMI/DP software volume. Local preflight, isolated build,
+verified backups and journaled swap. Never changes EFI, boot arguments, GPU
+modules or LaunchDaemons. The new audio executable is derived from the
+installed, previously repaired executable. No download or helper imports.
+"""
+import os,sys,json,hashlib,stat,subprocess,pathlib,re,ctypes,fcntl,signal,datetime,shutil,uuid,tempfile
+from pathlib import Path
+from contextlib import contextmanager
+ROOT=Path("/Library/NullMoth")
+EXT=Path("/Library/Extensions")
+KC=Path("/Library/KernelCollections/AuxiliaryKernelExtensions.kc")
+OTHER=Path("/Library/Apple/System/Library/Extensions/AppleMobileDevice.kext")
+AUDIO=EXT/"NMXAudio.kext/Contents/MacOS/NMXAudio"
+BOOT=Path("/System/Library/KernelCollections/BootKernelExtensions.kc")
+SYSTEM=BOOT.with_name("SystemKernelExtensions.kc")
+WORK=ROOT
+TX=ROOT/"r9000p-dp-audio-v1"
+BACKUP=TX/"backup"
+JOURNAL=TX/"journal.json"
+LIVE=(AUDIO,KC)
+TARGETS=list(map(str,LIVE))
+CACHE_TARGETS=set()
+ENV={"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","LC_ALL":"C","LANG":"C"}
+OLD_KC=@@PRIVATE_OLD_KC@@
+OLD="30fc0726410ee1c2fcbd673b6a5074b79c47bbef9f6062394c381ac7b04a27de"
+NEW="f93562291a2f4b72eaa263ab4cdf14fd50fbb563b75035172f1992611451214d"
+OLD_ID="1737D9F3-C9D8-3D72-ACCF-514C4C18FE48"
+NEW_ID="6AD643E9-1029-54B4-829C-0F2EEC556B16"
+GPU={"NVRM":"C592C229-9893-36E1-BBFA-1732BB887F71","NVRMFB":"C94337FC-0AFB-3667-ADC7-A3E07568681B"}
+BEFORE=bytes.fromhex("488b87a00000004885c07409554889e58b40185dc331c0c30f1f840000000000")
+AFTER=bytes.fromhex("488b0f31c0e31881b9bd00000048444d49740c488b8fa0000000e3038b4118c3")
+PINS=@@PRIVATE_PINS@@
+def need(ok,msg):
+    if not ok:raise RuntimeError(msg)
+def now():return datetime.datetime.now().astimezone().isoformat()
+def sha(p):
+    h=hashlib.sha256()
+    with p.open("rb") as f:
+        for b in iter(lambda:f.read(1048576),b""):h.update(b)
+    return h.hexdigest()
+def run(a,t=120):
+    p=subprocess.run([str(x) for x in a],env=ENV,stdin=subprocess.DEVNULL,capture_output=True,timeout=t)
+    return p
+def checked(a,t=120):
+    p=run(a,t);need(p.returncode==0,str(a[0])+": "+(p.stdout+p.stderr).decode(errors="replace")[-3500:])
+    return p.stdout.decode(errors="replace")
+def real(p):
+    need(p.is_absolute() and p.resolve(strict=True)==p,"symlink/alias path: "+str(p))
+def protected(p):
+    real(p);s=p.lstat()
+    need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,"unsafe parent: "+str(p))
+    need(not re.search(r"^\s*\d+:.*\ballow\b",checked(["/bin/ls","-lde",p]),re.M),"parent ACL grants access: "+str(p))
+def private(p):
+    protected(p);need(stat.S_IMODE(p.stat().st_mode)==0o700,"not root-private: "+str(p))
+def syncdir(p):
+    fd=os.open(p,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+def syncfile(p):
+    fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+        if hasattr(fcntl,"F_FULLFSYNC"):fcntl.fcntl(fd,fcntl.F_FULLFSYNC)
+    finally:os.close(fd)
+def nodes(p):
+    s=p.lstat()
+    if stat.S_ISDIR(s.st_mode):
+        yield p
+        for q in sorted(p.iterdir()):yield from nodes(q)
+    else:yield p
+def record(p,meta=False):
+    s=p.lstat();x={"uid":s.st_uid,"gid":s.st_gid,"mode":stat.S_IMODE(s.st_mode),"flags":s.st_flags}
+    if stat.S_ISDIR(s.st_mode):x.update(type="dir")
+    elif stat.S_ISREG(s.st_mode):
+        need(s.st_nlink==1,"hard-linked file: "+str(p))
+        x.update(type="file",sha256=sha(p),size=s.st_size)
+    elif stat.S_ISLNK(s.st_mode):x.update(type="link",target=os.readlink(p))
+    else:raise RuntimeError("special node: "+str(p))
+    if meta:
+        raw=checked(["/bin/ls","-lde",p])
+        x["acl"]=[l.strip() for l in raw.splitlines()[1:] if re.match(r"^\s*\d+:",l)]
+        names=checked(["/usr/bin/xattr","-s",p]).splitlines()
+        x["xattrs"]={n:hashlib.sha256(run_checked_bytes(["/usr/bin/xattr","-s","-p","-x",n,p])).hexdigest() for n in sorted(names)}
+    return x
+def run_checked_bytes(a):
+    p=run(a);need(p.returncode==0,"metadata read failed: "+str(a[-1]));return p.stdout
+def tree(p,meta=False):
+    return {("." if p==q else q.relative_to(p).as_posix()):record(q,meta) for q in nodes(p)}
+def without_flags(t):return {n:{k:v for k,v in v.items() if k!="flags"} for n,v in t.items()}
+def identity(p):
+    s=p.lstat();return [s.st_dev,s.st_ino]
+def durable_tree(p):
+    for q in reversed(list(nodes(p))):
+        if q.is_symlink():continue
+        if q.is_dir():syncdir(q)
+        else:syncfile(q)
+    syncdir(p.parent)
+def writej(j):
+    temp=TX/"journal.json.tmp"
+    # A previous interruption can leave a partial temp; never use it as a journal.
+    if temp.exists():
+        need(temp.is_file() and not temp.is_symlink() and temp.stat().st_uid==0,"unsafe journal temp")
+        temp.unlink()
+    with temp.open("x") as f:
+        json.dump(j,f,indent=2,ensure_ascii=False);f.write("\n");f.flush();os.fsync(f.fileno())
+        if hasattr(fcntl,"F_FULLFSYNC"):fcntl.fcntl(f.fileno(),fcntl.F_FULLFSYNC)
+    os.replace(temp,JOURNAL);syncdir(TX)
+def phase(j,s):
+    j["state"]=s;j["updated"]=now();writej(j)
+def entries(kc):
+    text=checked(["/usr/bin/kmutil","inspect","-a","x86_64","-A",kc],60)
+    d={}
+    for l in text.splitlines():
+        a=l.split("\t")
+        if len(a)>=3 and re.fullmatch(r"[A-Za-z0-9_.-]+",a[0]):
+            need(a[0] not in d,"duplicate KC ID")
+            d[a[0]]={"version":a[1],"path":a[2]}
+    need(bool(d),"no collection IDs")
+    return d,text
+def verify_entries(old,new):
+    need(new==old and len(new)==8,"KC entries, paths or versions changed")
+    need(new.get("com.nullmoth.NMXAudio")==dict(version="1.0.0",path=str(EXT/"NMXAudio.kext")),"audio KC entry")
+    for n in GPU:
+        need(new.get("com.nullmoth."+n)==dict(version="3.4.1",path=str(EXT/(n+".kext"))),"GPU KC entry")
+def swap(left,right,li,ri):
+    # Darwin SDK stdio.h: RENAME_SWAP == 0x00000002; same-volume exchange.
+    need(li[0]==ri[0],"cross-device exchange")
+    a=os.open(left.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    b=os.open(right.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        for fd,name,id_ in [(a,left.name,li),(b,right.name,ri)]:
+            s=os.stat(name,dir_fd=fd,follow_symlinks=False)
+            need([s.st_dev,s.st_ino]==id_,"inode changed before swap")
+        fn=ctypes.CDLL("/usr/lib/libSystem.B.dylib",use_errno=True).renameatx_np
+        fn.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint];fn.restype=ctypes.c_int
+        if fn(a,os.fsencode(left.name),b,os.fsencode(right.name),2):
+            e=ctypes.get_errno();raise OSError(e,os.strerror(e),str(left))
+        os.fsync(a);os.fsync(b)
+    finally:os.close(a);os.close(b)
+def prepare_object(index,target,source=None):
+    live=Path(target);real(live);protected(live.parent)
+    slot=TX/"slots"/str(index)
+    need(not slot.exists(),"slot already exists")
+    old=tree(live,True)
+    need(without_flags(old)==without_flags(tree(BACKUP/target.lstrip("/"),True)),"live vs backup metadata changed: "+target)
+    need(source is not None and target in TARGETS,"unexpected target")
+    checked(["/usr/bin/ditto","--rsrc","--extattr","--acl",source,slot],180)
+    # The protected original is never changed. New private files inherit its
+    # file flags where applicable (including restricted); fail if unsupported.
+    for p in reversed(list(nodes(slot))):
+        need(not p.is_symlink(),"unexpected link in replaceable object")
+        n="." if p==slot else p.relative_to(slot).as_posix()
+        info=old.get(n)
+        own=(info["uid"],info["gid"]) if info else (0,0)
+        os.chown(p,*own,follow_symlinks=False)
+        mode=info["mode"] if info else (stat.S_IMODE(p.stat().st_mode)&0o755)
+        os.chmod(p,mode)
+        flags=info["flags"] if info else (0x80000 if old["."]["flags"]&0x80000 else 0)
+        if p.lstat().st_flags!=flags:os.chflags(p,flags,follow_symlinks=False)
+        need(p.lstat().st_flags==flags,"new object flags not preserved: "+str(p))
+    new=tree(slot,True)
+    # Require source payload bytes unchanged after ownership/flag operations.
+    if source is not None:
+        src=tree(source)
+        for n,v in src.items():
+            if v["type"]=="file":need(new[n]["sha256"]==v["sha256"],"candidate copy mismatch: "+target+"/"+n)
+    durable_tree(slot)
+    return {"target":target,"slot":str(slot),"old_id":identity(live),"new_id":identity(slot),"old":old,"new":new}
+def disk_kind(row):
+    a,b=Path(row["target"]),Path(row["slot"])
+    i,j=identity(a),identity(b)
+    if i==row["old_id"] and j==row["new_id"]:return "old"
+    if i==row["new_id"] and j==row["old_id"]:return "new"
+    return "unknown"
+def verify_original(row,kind):
+    orig=Path(row["target"] if kind=="old" else row["slot"])
+    need(tree(orig,True)==row["old"],"original object changed: "+str(orig))
+def exchange(row,forward=True):
+    kind=disk_kind(row)
+    need(kind==("old" if forward else "new"),"unexpected disk state: "+row["target"])
+    verify_original(row,kind)
+    a,b=Path(row["target"]),Path(row["slot"])
+    newloc=b if forward else a
+    if forward or row["target"] not in CACHE_TARGETS:
+        need(tree(newloc,True)==row["new"],"candidate object changed: "+str(newloc))
+    swap(a,b,row["old_id"] if forward else row["new_id"],row["new_id"] if forward else row["old_id"])
+    need(disk_kind(row)==("new" if forward else "old"),"post-swap identity mismatch")
+    verify_original(row,"new" if forward else "old")
+def restore(j):
+    rows=j.get("rows",[])
+    need(rows,"no prepared objects")
+    targets=[r["target"] for r in rows]
+    need(targets==TARGETS[:len(targets)] and len(targets)<=len(TARGETS),"journal targets invalid")
+    # Verify every original and state before beginning rollback.
+    for i,r in enumerate(rows):
+        need(r["slot"]==str(TX/"slots"/str(i)),"journal slot invalid")
+        kind=disk_kind(r);need(kind in ("old","new"),"unknown disk state: "+r["target"])
+        verify_original(r,kind)
+        if kind=="new" and r["target"] not in CACHE_TARGETS:
+            need(tree(Path(r["target"]),True)==r["new"],"unknown installed candidate: "+r["target"])
+    phase(j,"restoring")
+    for r in reversed(rows):
+        if disk_kind(r)=="new":
+            j["pending"]=r["target"];writej(j)
+            exchange(r,False)
+            print("RESTORED",r["target"],flush=True)
+    need(all(disk_kind(r)=="old" for r in rows),"not all originals restored")
+    need(sha(KC)==OLD_KC and sha(AUDIO)==OLD,"baseline hash not restored")
+    j["pending"]=None;phase(j,"restored")
+    print("RESTORE_PASS",str(TX),"reboot manually after saving work",flush=True)
+@contextmanager
+def lock():
+    f=os.open(WORK/"r9000p-dp.lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    try:
+        st=os.fstat(f);need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1 and stat.S_IMODE(st.st_mode)==0o600,"unsafe lock")
+        fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        need(not (ROOT/"install.lock").exists(),"official installer guard exists")
+        yield
+    finally:os.close(f)
+def stop(sig,frame):raise InterruptedError("interrupted signal "+str(sig))
+def candidate(data):
+    need(len(data)==445136 and hashlib.sha256(data).hexdigest()==OLD,"unrecognized NMXAudio, PinELD patch required")
+    uid=uuid.UUID(OLD_ID).bytes
+    need(data.count(uid)==1 and data.index(uid)==1240 and data[1232:1240]==bytes.fromhex("1b00000018000000"),"unexpected LC_UUID")
+    need(data.count(BEFORE)==1 and data[0x1c890:0x1c8b0]==BEFORE and len(AFTER)==32,"unexpected audio selector")
+    data=data.replace(BEFORE,AFTER).replace(uid,uuid.UUID(NEW_ID).bytes)
+    need(hashlib.sha256(data).hexdigest()==NEW,"generated content mismatch")
+    return data
+def verify_content(kc,new):
+    data=kc.read_bytes()
+    for val in GPU.values():need(data.count(uuid.UUID(val).bytes)==1,"CE7 driver missing or duplicated")
+    for old,changed in [(BEFORE,AFTER),(uuid.UUID(OLD_ID).bytes,uuid.UUID(NEW_ID).bytes)]:
+        need(data.count(changed if new else old)==1 and (old if new else changed) not in data,"wrong embedded NMXAudio")
+def idle():
+    keys=['debug.nvrmfb_ce_'+s for s in ('trial','busy','fault','held')]+['debug.nvrmfb_ce15_trial']
+    vals=checked(['/usr/sbin/sysctl','-n']+keys).split()
+    need(vals==['0']*len(keys),"CE is active, busy or in error; leave settings unchanged")
+def loaded():
+    out=checked(["/usr/sbin/kextstat"],30)
+    def one(n):
+        a=[l.upper() for l in out.splitlines() if "com.nullmoth."+n+" (" in l]
+        need(len(a)==1,"unexpected loaded "+n)
+        return a[0]
+    for k,v in GPU.items():need(v in one(k),"not CE7")
+    audio=one("NMXAudio")
+    need((OLD_ID in audio) != (NEW_ID in audio),"unexpected loaded NMXAudio")
+    return NEW_ID if NEW_ID in audio else OLD_ID
+def files(expected):
+    need(checked(["/usr/bin/sw_vers","-buildVersion"]).strip()=="25G342" and checked(["/usr/bin/uname","-m"]).strip()=="x86_64","unsupported platform")
+    for base in (EXT,OTHER,KC.parent,AUDIO.parent,AUDIO.parent.parent,AUDIO.parent.parent.parent,Path('/Library/LaunchDaemons')):
+        protected(base)
+    paths=set()
+    for root in (EXT,OTHER):
+        for f in nodes(root):
+            need(not f.is_symlink() and f.stat().st_uid==0 and not f.stat().st_mode&0o022,"unexpected entry: "+str(f))
+            if not f.is_dir():paths.add(str(f))
+    jobs={k for k in PINS if k.startswith('/Library/LaunchDaemons/')}
+    need(len(jobs)==2 and paths|jobs==set(PINS),"extension inputs changed")
+    for path,digest in PINS.items():
+        q=Path(path);real(q);s=q.stat()
+        need(stat.S_ISREG(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,"metadata changed: "+path)
+        need(sha(q)==(expected if q==AUDIO else digest),"unexpected input: "+path)
+    for q in LIVE:
+        real(q);s=q.stat()
+        need(s.st_nlink==1 and s.st_uid==0 and stat.S_ISREG(s.st_mode) and not s.st_mode&0o022,"invalid live file: "+str(q))
+    need(sha(BOOT)=="9bb053cf695957c13ce4b5497490b1f24ab69fea1cdeed57138580a8235ba840" and sha(SYSTEM)=="b4b618bfb835fc761cf59f00904e4ef865a0d2a6dad3cd76dd827f91c1d8b5a7","system collection changed")
+def baseline():
+    files(OLD)
+    need(sha(KC)==OLD_KC and loaded()==OLD_ID,"expected current CE7 KC and original audio")
+    verify_content(KC,False)
+    idle()
+    old=entries(KC)[0];verify_entries(old,old)
+    need(shutil.disk_usage(EXT).free>1<<30,"free space below 1 GiB")
+    data=candidate(AUDIO.read_bytes())
+    reg=checked(['/usr/sbin/ioreg','-r','-c','NMXAudioEngine','-l','-w0','-d','1'])
+    need(reg.count('"IOAudioEngineDescription" = "NVIDIA (0x009f) (HDMI/DP 8ch)"')==3 and 'Realtek (0x0287) (Analog)' in reg,"audio topology changed")
+    print("BASELINE_PASS",len(old),"entries, CE7 and PinELD",flush=True)
+    return old,data
+def verify():
+    files(NEW)
+    verify_content(KC,True)
+    rows=entries(KC)[0]
+    verify_entries(rows,rows)
+    live=loaded()
+    print("DP_AUDIO_DISK_PASS",NEW_ID,sha(KC),"loaded",live,flush=True)
+    return live
+def build_kc(old,repo=EXT,work=TX):
+    # The trial collection can only be inspected. Build the installed KC separately from live paths.
+    cmd=["/usr/bin/kmutil","create","-n","aux","--volume-root","/","--allow-missing-kdk",
+         "-B","/System/Library/KernelCollections/BootKernelExtensions.kc",
+         "-S","/System/Library/KernelCollections/SystemKernelExtensions.kc","--repository",repo]
+    if Path("/System/Library/Kernels/kernel").is_file():cmd+=["--kernel","/System/Library/Kernels/kernel"]
+    for p in sorted(repo.glob("*.kext")):cmd+=["-p",p]
+    trial=repo!=EXT
+    need((trial and work!=TX) or (not trial and work==TX),"incorrect build destination")
+    result=work/("trial.kc" if trial else "final-path.kc")
+    cmd+=["-p",OTHER,"-A",result]
+    p=run(cmd,240);(work/"kmutil-create.log").write_bytes(p.stdout+p.stderr)
+    need(p.returncode==0,("trial" if trial else "live-path")+" KC failed: "+(p.stdout+p.stderr).decode(errors="replace")[-2600:])
+    new,text=entries(result)
+    if trial:
+        for k,item in new.items():
+            if item["path"]==str(OTHER):continue
+            path=Path(item["path"])
+            need(path.parent==repo,"unexpected trial path: "+str(path))
+            item["path"]=str(EXT/path.name)
+    verify_entries(old,new)
+    (work/"kc-inspect.txt").write_text(text)
+    verify_content(result,True)
+    need(sha(KC)==OLD_KC,"live KC changed before publication")
+    return result
+
+def trial(old,data,root):
+    with tempfile.TemporaryDirectory(prefix="r9000p-audio-test-",dir=root) as name:
+        work=Path(name)
+        if os.geteuid()==0:private(work)
+        else:need(work.stat().st_uid==os.geteuid(),"stage ownership")
+        repo=work/"repository";repo.mkdir(mode=0o700)
+        for ext in sorted(EXT.glob('*.kext')):
+            shutil.copytree(ext,repo/ext.name,symlinks=True)
+        f=repo/AUDIO.relative_to(EXT)
+        real(f)
+        need(f.stat().st_nlink==1 and f.stat().st_uid==os.geteuid() and sha(f)==OLD,"stage mismatch")
+        f.write_bytes(data);need(sha(f)==NEW,"bad candidate")
+        for path,hash_ in PINS.items():
+            if path.startswith(str(EXT)+'/'):
+                q=repo/Path(path).relative_to(EXT)
+                need(sha(q)==(NEW if q==f else hash_),"staged inputs differ")
+        result=build_kc(old,repo,work)
+        need(sha(AUDIO)==OLD and sha(KC)==OLD_KC,"live changes during trial")
+        print("TRIAL_KC_PASS",len(old),"entries",NEW_ID,flush=True)
+def stage_apply(old,data):
+    TX.mkdir(mode=0o700);private(TX)
+    (TX/"slots").mkdir(mode=0o700)
+    (TX/"candidate").write_bytes(data);syncfile(TX/"candidate")
+    need(sha(TX/"candidate")==NEW,"staging mismatch")
+    f=TX/"Install-DPVolume.py"
+    f.write_bytes(Path(__file__).read_bytes());syncfile(f)
+    j={"candidate":NEW,"rows":[],"pending":None}
+    phase(j,"preparing")
+    try:
+        for q in LIVE:
+            dest=BACKUP/str(q).lstrip("/")
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            checked(["/usr/bin/ditto","--rsrc","--extattr","--acl",q,dest])
+            need(sha(dest)==sha(q),"backup mismatch")
+            syncfile(dest);syncdir(dest.parent)
+        baseline()
+        for idx,q in enumerate(LIVE):
+            if q==AUDIO:
+                src=TX/"candidate"
+            else:
+                files(NEW)
+                src=build_kc(old)
+                syncfile(src)
+            r=prepare_object(idx,str(q),src)
+            need(r["old"]["."]["sha256"]==(OLD if q==AUDIO else OLD_KC),"live object changed")
+            need(r["new"]["."]["sha256"]==(NEW if q==AUDIO else sha(src)),"staging changed")
+            j["rows"].append(r);j["pending"]=str(q);phase(j,"applying")
+            idle();exchange(r)
+            print("SWAPPED",q,flush=True)
+        need(sha(KC)==sha(TX/"final-path.kc"),"published KC mismatch")
+        verify_entries(old,entries(KC)[0])
+        need(verify()==OLD_ID,"unexpected running system")
+        j["pending"]=None;phase(j,"applied")
+        print("APPLY_PASS",NEW_ID,"manual restart required",flush=True)
+    except BaseException:
+        for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):signal.signal(sig,signal.SIG_IGN)
+        try:
+            if any(disk_kind(r)!="old" for r in j["rows"]):restore(j)
+            else:phase(j,"failed-before-swap");print("LIVE_NOT_CHANGED")
+        except BaseException:
+            print("RECOVERY_REQUIRED - DO NOT REBOOT",TX,file=sys.stderr);raise
+        raise
+def main():
+    need(len(sys.argv)==2 and sys.argv[1] in ("--check","--verify","--trial","--apply","--restore","--status"),"unknown command")
+    mode=sys.argv[1]
+    if mode=="--check":baseline();return
+    if mode=="--verify":
+        live=verify()
+        if live==NEW_ID:print("DP_AUDIO_LOADED")
+        else:print("PENDING_RESTART")
+        return
+    need(os.geteuid()==0,"administrator required")
+    os.umask(0o077);protected(ROOT)
+    with lock():
+        if mode in ("--status","--restore"):
+            private(TX);real(JOURNAL)
+            j=json.loads(JOURNAL.read_text())
+            need(j.get("candidate")==NEW,"unrecognized transaction")
+            print("STATE",j["state"],"pending",j["pending"],flush=True)
+            if mode=="--status":return
+            idle()
+            files(sha(AUDIO))
+            need(sha(AUDIO) in (OLD,NEW),"unrecognized current audio")
+            restore(j);return
+        need(not TX.exists(),"existing audio transaction, check --status")
+        old,data=baseline()
+        trial(old,data,WORK)
+        old,data=baseline()
+        if mode=="--trial":print("TEST_ONLY_LIVE_UNCHANGED");return
+        stage_apply(old,data)
+if __name__=="__main__":
+    for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):signal.signal(sig,stop)
+    try:sys.exit(main())
+    except Exception as e:
+        msg="REFUSED - DO NOT REBOOT" if sys.argv[1:] in (["--apply"],["--restore"]) else "STOP"
+        print(msg,str(e),file=sys.stderr,flush=True);sys.exit(1)
