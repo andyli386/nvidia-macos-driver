@@ -56,6 +56,7 @@ static inline thread_call_t nvrmfbCall(thread_call_func_t fn, thread_call_param_
 #include "../nvrm_ddc_abi.h"
 #include "../nvrm_off_bar.h"
 #include "../nvrm_edp_backlight.h"
+#include "../nvrm_ce_trial.h"
 #include "nvrm-allocation-table.h"
 static IORecursiveLock *startLock();
 class NVRMCallReference {
@@ -902,6 +903,9 @@ public:
 
     IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
                                   void *param1, void *param2, void *param3, void *param4) APPLE_KEXT_OVERRIDE;
+    bool ceGrantReady();
+    int cePrivateTest(int epoch,NvU64 logical);
+    int ceInspect(int epoch,NvU64 logical);
     bool     vramGrant(struct NVRMVramRequest *r);
     bool     vramRelease(struct NVRMVramRequest *r);
     uint32_t fVramGrantLogged = 0;
@@ -1883,6 +1887,7 @@ bool NVRMNVDAFramebuffer::kapiInit()
 }
 
 
+static void ceDisable();
 static NVRMNVDAFramebuffer *gFB = nullptr;
 // Every started framebuffer, so hot-plug can find the one driving a display that went away and came back.
 static NVRMNVDAFramebuffer *gFBs[16];
@@ -3608,6 +3613,7 @@ void NVRMNVDAFramebuffer::scheduleCall(thread_call_t call, uint64_t deadline)
 }
 void NVRMNVDAFramebuffer::stop(IOService *provider)
 {
+    ceDisable();
     if (fAudioReady) { fAudioReady->remove(); fAudioReady = nullptr; }
     if (fCodecReady) { fCodecReady->remove(); fCodecReady = nullptr; }
     if (fFlipCacheLock) {
@@ -4952,9 +4958,560 @@ static struct { struct NvKmsKapiMemory *m; void *k; NvU64 n; } gParkedForever[64
 static int      gNParkedForever   = 0;
 static volatile SInt64 gVramParkedBytes = 0;
 static volatile SInt64 gCntGrant, gCntGrantBytes, gCntRelease, gCntReleaseBytes;
+// Large successful requests only. Fields are cumulative, sampled by difference.
+static volatile SInt64 gLargeN;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_large_n, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gLargeN, "successful grants of at least 16 MiB");
+static volatile SInt64 gLargeBytes;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_large_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gLargeBytes, "bytes granted");
+static volatile SInt64 gLargeGate;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_large_gate_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gLargeGate, "waiting for display gate");
+static volatile SInt64 gLargeAlloc;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_large_alloc_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gLargeAlloc, "NVKMS allocation, including retries");
+static volatile SInt64 gLargeMap;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_large_map_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gLargeMap, "NVKMS kernel mapping, including retries");
+static volatile SInt64 gLargeClear;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_large_clear_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gLargeClear, "full zero and live aperture probe");
+static volatile SInt64 gLargeTotal;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_large_total_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gLargeTotal, "request through grant publication");
+
+static inline void nvrmLargeAddUs(volatile SInt64 *sum, uint64_t ticks)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(ticks, &ns);
+    OSAddAtomic64((SInt64)(ns / 1000ull), sum);
+}
+
 // Refusals by kind (#399): the budget was spent; the kernel mapping failed with free bytes but no hole that fits
 // (fragmentation); the mapping failed although a recorded hole fits (RM's own mappings hold the rest).
 static volatile SInt64 gCntRefusedBudget, gCntRefusedFrag, gCntRefusedRm;
+// Default off. An administrator can run a private, full-size validation first,
+// then enable just this size for this display power cycle.
+// Each size has a separate proof, exact descriptor capacity and counters.
+// The display gate, global fault/quarantine and control serialization are shared.
+struct NVRMCeState {
+    int Enabled, Verified, Inspected, Reason, LastSkip;
+    volatile SInt64 Api, Device, Queue, Extent, Other, Recheck, Recovered, FallbackUs;
+    volatile SInt64 Prefix, LateCheck, LateHit, LateCut, PrefixUs;
+    volatile SInt64 Desc, Attempts, OK, Skip, Us, ProbeUs, Checked;
+};
+static NVRMCeState gCeBig, gCeSmall;
+static NVRMCeState gCeUnlisted; // no control entry; always disabled
+static NVRMCeState gCe74;
+static volatile SInt64 gCe74Grants, gCe74ClearUs, gCe74TotalUs, gCe74GateUs;
+static NVRMCeState gCe78;
+static volatile SInt64 gCe78Grants, gCe78ClearUs, gCe78TotalUs, gCe78GateUs;
+static NVRMCeState gCe117;
+static volatile SInt64 gCe117Grants, gCe117ClearUs, gCe117TotalUs, gCe117GateUs;
+static NVRMCeState gCe285;
+static volatile SInt64 gCe285Grants, gCe285ClearUs, gCe285TotalUs, gCe285GateUs;
+
+static int gCeBusy, gCeEpoch;
+static volatile SInt64 gCeFault, gCeHeld;
+static volatile SInt64 gCe15Grants, gCe15ClearUs, gCe15TotalUs, gCe15GateUs;
+static_assert(!(NVRM_CE_BYTES%16384) && !(NVRM_CE15_BYTES%16384),"private readback chunk alignment");
+static inline NVRMCeState &ceState(NvU64 bytes)
+{
+    if (bytes==NVRM_CE_BYTES) return gCeBig;
+    if (bytes==NVRM_CE15_BYTES) return gCeSmall;
+    if (bytes==NVRM_CE74_BYTES) return gCe74;
+    if (bytes==NVRM_CE78_BYTES) return gCe78;
+    if (bytes==NVRM_CE117_BYTES) return gCe117;
+    if (bytes==NVRM_CE285_BYTES) return gCe285;
+    return gCeUnlisted;
+}
+static inline NvU64 ceSlotBytes(int slot)
+{
+    switch (slot) {
+        case 0: return NVRM_CE_BYTES;
+        case 1: return NVRM_CE15_BYTES;
+        case 2: return NVRM_CE74_BYTES;
+        case 3: return NVRM_CE78_BYTES;
+        case 4: return NVRM_CE117_BYTES;
+        case 5: return NVRM_CE285_BYTES;
+        default: return 0;
+    }
+}
+static NvKmsKapiMemory *gCeHeldObject;
+static void *gCeHeldMapping;
+static inline int ceLoad(int *v) { return __atomic_load_n(v,__ATOMIC_ACQUIRE); }
+static inline void ceSet(int *v,int n) { __atomic_store_n(v,n,__ATOMIC_RELEASE); }
+static void ceReset(NVRMCeState &st)
+{
+    ceSet(&st.Enabled,0);
+    ceSet(&st.Inspected,0);
+    ceSet(&st.Verified,0);
+}
+static void ceDisable()
+{
+    __atomic_add_fetch(&gCeEpoch,1,__ATOMIC_ACQ_REL);
+    ceReset(gCeBig);
+    ceReset(gCeSmall);
+    ceReset(gCe74);
+    ceReset(gCe78);
+    ceReset(gCe117);
+    ceReset(gCe285);
+}
+static void ceFail()
+{
+    ceDisable();
+    OSAddAtomic64(1,&gCeFault);
+}
+static void ceHold(NvKmsKapiMemory *m,void *k,NvU64 n)
+{
+    // A fence that did not complete cannot safely be followed by CPU fallback,
+    // unmapping or returning this allocation to the pool. Keep the BAR charge.
+    gCeHeldObject=m; gCeHeldMapping=k;
+    OSAddAtomic64((SInt64)n,&gCeHeld);
+    ceFail();
+}
+static int ceTrialGrant(IOService *rm, void *dev, void *obj, void *mapping, NvU64 bytes, bool pilot, unsigned *miss=nullptr)
+{
+    if (miss) *miss=0;
+    if (!rm || !dev || !obj || !mapping || !nvrmCeLogicalOK(bytes)) return CE_NOT_STARTED;
+    NVRMCeState &st=ceState(bytes);
+    if (!nvrmCeExtentOK(bytes,(NvU64)st.Desc)) return CE_NOT_STARTED;
+    const OSSymbol *name=OSSymbol::withCString(NVRM_CE_FN);
+    if (!name) return CE_NOT_STARTED;
+    volatile NvU64 *q=(volatile NvU64 *)mapping;
+    const NvU64 count=bytes/sizeof(NvU64);
+    const NvU64 indices[5]={0,count/4,count/2,3*count/4,count-1};
+    const NvU64 tag=0x5aa55aa5aa55aa55ull;
+    for (unsigned i=0;i<5;i++) q[indices[i]]=tag+i;
+    __asm__ __volatile__("mfence" ::: "memory");
+    bool painted=true;
+    for (unsigned i=0;i<5;i++) if (q[indices[i]]!=tag+i) painted=false;
+    if (!painted) { name->release(); ceFail(); return CE_NOT_STARTED; }
+    NVRMClearTrial trial={dev,obj,bytes,CE_NOT_STARTED,0,2,0,(NvU64)st.Desc};
+    uint64_t start=mach_absolute_time();
+    const IOReturn rc=rm->callPlatformFunction(name,false,&trial,nullptr,nullptr,nullptr);
+    if (pilot) {
+        ceSet(&st.Reason,(int)trial.reason);
+        st.Desc=(SInt64)trial.descriptorBytes;
+    }
+    nvrmLargeAddUs(pilot?&st.ProbeUs:&st.Us,mach_absolute_time()-start);
+    name->release();
+    if (trial.outcome==CE_NOT_STARTED) {
+        // Only trust the RM stage on a completed bridge call. 7 and 8 in
+        // nvrmTrialZero precede nvrmTrialLocked and any CE submission.
+        if (miss && !pilot && rc==kIOReturnSuccess) *miss=trial.reason;
+        return CE_NOT_STARTED;
+    }
+    if (trial.outcome!=CE_COMPLETE || rc!=kIOReturnSuccess ||
+        !nvrmCeExtentOK(bytes,trial.descriptorBytes) ||
+        trial.descriptorBytes!=trial.expectedDescriptorBytes) return CE_UNCERTAIN;
+    __asm__ __volatile__("mfence" ::: "memory");
+    for (unsigned i=0;i<5;i++) if (q[indices[i]]!=0) { ceFail(); return CE_NOT_STARTED; }
+    return CE_COMPLETE;
+}
+static bool ceAllowed(bool ready,NvU64 bytes)
+{
+    if (!ready || !nvrmCeLogicalOK(bytes)) return false;
+    NVRMCeState &st=ceState(bytes);
+    return ceLoad(&st.Enabled)==2 && ceLoad(&st.Verified)==1 &&
+           st.Checked==(SInt64)bytes && nvrmCeExtentOK(bytes,(NvU64)st.Desc) &&
+           !ceLoad(&gCeBusy) && !gCeFault && !gCeHeldObject && !gCeHeldMapping;
+}
+static void ceRecordFirstMiss(NVRMCeState &st,unsigned why)
+{
+    volatile SInt64 *n=&st.Other;
+    if (why==7) n=&st.Api;
+    else if (why==8) n=&st.Device;
+    else if (why==19 || why==20) n=&st.Queue;
+    else if (why==15 || why==25) n=&st.Extent;
+    OSAddAtomic64(1,n);
+}
+// First, try a quick nonblocking admission. Never repeat a GPU submission,
+// never re-enter the control path, and never sleep under the display lock.
+// Limit eligibility for the second call, not the CE completion interval.
+static bool ceMayRecheck(unsigned why, int epoch, uint64_t start)
+{
+    if ((why!=7 && why!=8) || epoch!=ceLoad(&gCeEpoch)) return false;
+    uint64_t ns=0;
+    absolutetime_to_nanoseconds(mach_absolute_time()-start,&ns);
+    if (ns>=64000) return false;
+    for (unsigned i=0;i<128;++i) __asm__ __volatile__("pause" ::: "memory");
+    absolutetime_to_nanoseconds(mach_absolute_time()-start,&ns);
+    return ns<64000 && epoch==ceLoad(&gCeEpoch);
+}
+// Only a second confirmed API miss can reach the split CPU clear.
+// All five paint/readback words except q[0] are outside this prefix.
+// A new bridge call paints q[0] again, so clear it explicitly on a lock miss.
+// For any other final result, keep the original full clear or quarantine.
+static constexpr size_t kCePrefixBytes=1536u*1024u;
+static_assert(!(NVRM_CE74_BYTES%16384) && kCePrefixBytes<NVRM_CE74_BYTES/4-sizeof(NvU64), "private check alignment and prefix");
+static_assert(!(NVRM_CE78_BYTES%16384) && kCePrefixBytes<NVRM_CE78_BYTES/4-sizeof(NvU64), "private check alignment and prefix");
+static_assert(!(NVRM_CE117_BYTES%16384) && kCePrefixBytes<NVRM_CE117_BYTES/4-sizeof(NvU64), "private check alignment and prefix");
+static_assert(!(NVRM_CE285_BYTES%16384) && kCePrefixBytes<NVRM_CE285_BYTES/4-sizeof(NvU64), "private check alignment and prefix");
+
+static_assert(kCePrefixBytes%sizeof(NvU64)==0 &&
+              kCePrefixBytes<NVRM_CE15_BYTES/4-sizeof(NvU64),"invalid CE prefix");
+static bool ceWithinWindow(uint64_t start,uint64_t limitNs)
+{
+    uint64_t ns=0;
+    absolutetime_to_nanoseconds(mach_absolute_time()-start,&ns);
+    return ns<limitNs;
+}
+static bool ceUsablePower(NVRMNVDAFramebuffer *fb)
+{
+    return fb && fb->ceGrantReady();
+}
+static IOService *ceOwner(IOService *fb)
+{
+    IOService *rm=fb->getProvider();
+    while (rm && strcmp(rm->getMetaClass()->getClassName(),"NVRM")!=0) rm=rm->getProvider();
+    return rm;
+}
+bool NVRMNVDAFramebuffer::ceGrantReady()
+{
+    return fKms && fDev && fModeSet && fPowerOn && !fHeadSlept && !fSysSlept &&
+           !fSubmissionFaulted && !fProxy && !fDpyLost && !OSAddAtomic(0,&fStopping) && !isInactive();
+}
+// One diagnostic allocation. Hold the same recursive display gate for grant,
+// inspection and release. No GPU submission, no paint, no sleep between phases.
+int NVRMNVDAFramebuffer::ceInspect(int epoch,NvU64 logical)
+{
+    if (!nvrmCeLogicalOK(logical)) return EINVAL;
+    NVRMCeState &st=ceState(logical);
+    NVRMDisplayGate gate;
+    if (!gate.valid() || !ceGrantReady() || !rmGpuReady() || ceLoad(&gCeEpoch)!=epoch) return EBUSY;
+    NVRMVramRequest r={};
+    r.version=NVRM_VRAM_ABI_VERSION;
+    r.size=logical;
+    if (!vramGrant(&r)) return ENOMEM;
+    int err=ENOTSUP;
+    IOService *rm=ceOwner(this);
+    const OSSymbol *name=OSSymbol::withCString(NVRM_CE_FN);
+    ceSet(&st.Reason,1);
+    if (rm && name && r.handle && r.kva && r.actualSize==logical && ceLoad(&gCeEpoch)==epoch) {
+        NVRMClearTrial check={fDev,r.handle,r.actualSize,CE_NOT_STARTED,1,2,0,0};
+        IOReturn rc=rm->callPlatformFunction(name,false,&check,nullptr,nullptr,nullptr);
+        ceSet(&st.Reason,(int)check.reason);
+        st.Desc=(SInt64)check.descriptorBytes;
+        if (check.outcome!=CE_NOT_STARTED) {
+            name->release();
+            ceHold((NvKmsKapiMemory *)r.handle,r.kva,r.actualSize);
+            return EIO;
+        }
+        if (rc==kIOReturnSuccess && check.reason==21 && nvrmCeExtentOK(r.actualSize,check.descriptorBytes)) err=0;
+    }
+    if (name) name->release();
+    if (!ceGrantReady() || !rmGpuReady() || !vramRelease(&r)) {
+        ceHold((NvKmsKapiMemory *)r.handle,r.kva,r.actualSize);
+        return EIO;
+    }
+    if (ceLoad(&gCeEpoch)!=epoch) return ECANCELED;
+    return err;
+}
+// No surface is handed to a client by this path. Retain the framebuffer; only
+// touch the aperture while its display gate is held, in 16 KiB pieces. Sleep
+// between batches with that gate released. Never resume the test after sleep.
+int NVRMNVDAFramebuffer::cePrivateTest(int epoch,NvU64 logical)
+{
+    if (!nvrmCeLogicalOK(logical)) return EINVAL;
+    NVRMCeState &st=ceState(logical);
+    NVRMVramRequest r={};
+    r.version=NVRM_VRAM_ABI_VERSION; r.size=logical;
+    {
+        NVRMDisplayGate gate;
+        if (!gate.valid() || !ceGrantReady() || ceLoad(&gCeEpoch)!=epoch || !rmGpuReady()) return EBUSY;
+        if (!vramGrant(&r)) return ENOMEM;
+    }
+    int err=0;
+    if (r.actualSize!=logical || !r.kva || !r.handle) err=EINVAL;
+    const uint64_t begin=mach_absolute_time();
+    for (int pass=0;pass<2 && !err;++pass) {
+        for (NvU64 pos=0;pos<r.actualSize;pos+=16384) {
+            {
+                NVRMDisplayGate gate;
+                if (!gate.valid() || !ceGrantReady() || ceLoad(&gCeEpoch)!=epoch || !rmGpuReady()) { err=ECANCELED; break; }
+                uint64_t ns=0; absolutetime_to_nanoseconds(mach_absolute_time()-begin,&ns);
+                if (ns>20000000000ull) { err=ETIMEDOUT; break; }
+                volatile NvU64 *q=(volatile NvU64 *)((unsigned char *)r.kva+pos);
+                if (!pass) {
+                    NvU64 *dst=(NvU64 *)q; size_t words=16384/sizeof(NvU64);
+                    __asm__ __volatile__("rep stosq" : "+D"(dst), "+c"(words) : "a"(0xa55a3cc3a55a3cc3ull) : "memory");
+                    __asm__ __volatile__("mfence" ::: "memory");
+                    if (q[0]!=0xa55a3cc3a55a3cc3ull || q[2047]!=0xa55a3cc3a55a3cc3ull) { err=EIO; break; }
+                } else {
+                    NvU64 diff=0;
+                    for (unsigned i=0;i<16384/sizeof(NvU64);++i) diff|=q[i];
+                    if (diff) { err=EIO; break; }
+                    OSAddAtomic64(16384,&st.Checked);
+                }
+            }
+            if (pass || (pos & 0x3ffff)==0) IOSleep(1);
+        }
+        if (!pass && !err) {
+            NVRMDisplayGate gate;
+            if (!gate.valid() || !ceGrantReady() || ceLoad(&gCeEpoch)!=epoch || !rmGpuReady()) { err=ECANCELED; break; }
+            int rc=ceTrialGrant(ceOwner(this),fDev,r.handle,r.kva,r.actualSize,true);
+            if (rc==CE_UNCERTAIN) {
+                ceHold((NvKmsKapiMemory *)r.handle,r.kva,r.actualSize);
+                return EIO;
+            }
+            if (rc!=CE_COMPLETE) err=gCeFault?EIO:ENOTSUP;
+        }
+    }
+    {
+        NVRMDisplayGate gate;
+        if (!gate.valid() || !ceGrantReady() || !rmGpuReady() || !vramRelease(&r)) {
+            ceHold((NvKmsKapiMemory *)r.handle,r.kva,r.actualSize);
+            return EIO;
+        }
+        if (err==EIO && !gCeFault) ceFail();
+    }
+    return err;
+}
+static int ceControl(int cmd,int slot=0)
+{
+    const NvU64 logical=ceSlotBytes(slot);
+    if (!logical) return EINVAL;
+    NVRMCeState &st=ceState(logical);
+    if (cmd==0) {
+        if (slot==0) { ceDisable(); return 0; }
+        if (__atomic_exchange_n(&gCeBusy,1,__ATOMIC_ACQ_REL)) return EBUSY;
+        ceReset(st);
+        ceSet(&gCeBusy,0);
+        return 0;
+    }
+    if (cmd!=1 && cmd!=2 && cmd!=3) return EINVAL;
+    if (__atomic_exchange_n(&gCeBusy,1,__ATOMIC_ACQ_REL)) return EBUSY;
+    int err=0;
+    const int epoch=ceLoad(&gCeEpoch);
+    NVRMNVDAFramebuffer *fb=nullptr;
+    {
+        NVRMDisplayGate gate;
+        if (!gate.valid() || !ceUsablePower(gFB) || gCeFault || gCeHeldObject || gCeHeldMapping) err=EBUSY;
+        else if (cmd==3) {
+            if (ceLoad(&st.Enabled)) err=EBUSY;
+            else {
+                ceSet(&st.Verified,0);
+                ceSet(&st.Inspected,0);
+                ceSet(&st.Reason,0);
+                st.Desc=0; st.ProbeUs=0; st.Checked=0;
+                OSAddAtomic64(1,&st.Attempts);
+                err=gFB->ceInspect(epoch,logical);
+            }
+        }
+        else if (cmd==1 && (!ceLoad(&st.Inspected) ||
+                 !nvrmCeExtentOK(logical,(NvU64)st.Desc))) err=EPERM;
+        else if (cmd==2 && (!ceLoad(&st.Verified) || st.Checked!=(SInt64)logical ||
+                 !nvrmCeExtentOK(logical,(NvU64)st.Desc))) err=EPERM;
+        else if (cmd==1) {
+            ceSet(&st.Inspected,0);
+            OSAddAtomic64(1,&st.Attempts);
+            ceSet(&st.Reason,0);
+            ceSet(&st.Enabled,0); ceSet(&st.Verified,0);
+            st.Checked=0; st.ProbeUs=0;
+            fb=gFB; fb->retain();
+        }
+    }
+    if (fb) {
+        err=fb->cePrivateTest(epoch,logical);
+        fb->release();
+        if (!err && st.Checked!=(SInt64)logical) err=EIO;
+    }
+    if (!err) {
+        if (cmd==3) ceSet(&st.Inspected,1);
+        else if (cmd==1) ceSet(&st.Verified,1);
+        else ceSet(&st.Enabled,2);
+        if (ceLoad(&gCeEpoch)!=epoch || gCeFault) { ceDisable(); err=ECANCELED; }
+    }
+    ceSet(&gCeBusy,0);
+    return err;
+}
+// XNU userland_sysctl restarts the entire handler on EAGAIN.
+// A write is one attempt, including any future helper returning EWOULDBLOCK.
+static int ceSysctlStatus(int rc)
+{
+    return rc==EAGAIN ? EBUSY : rc;
+}
+static int nvrmfb_ce_sysctl SYSCTL_HANDLER_ARGS
+{
+    const NvU64 logical=ceSlotBytes(arg2);
+    if (!logical) return EINVAL;
+    int value=ceLoad(&ceState(logical).Enabled);
+    int err=sysctl_handle_int(oidp,&value,0,req);
+    if (err || !req->newptr) return ceSysctlStatus(err);
+    return ceSysctlStatus(ceControl(value,arg2));
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_ce_trial, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, nvrmfb_ce_sysctl, "I", "0 cancel, 3 inspect only, 1 private validation, 2 enable verified size until sleep");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce_last_skip, CTLFLAG_RD | CTLFLAG_LOCKED, &gCeBig.LastSkip, 0, "last regular fallback reason, 0 local/transport");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_api, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.Api, "first refusal at RM API conditional acquire");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_device, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.Device, "first refusal at RM device conditional acquire");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_queue, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.Queue, "first refusal at CE queue check");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_extent, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.Extent, "first refusal at descriptor size or drift check");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_other, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.Other, "other first refusals including bridge or local validation");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_recheck, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.Recheck, "extra admission checks on unsubmitted grants");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_recovered, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.Recovered, "grants completed on second admission");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_prefix, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.Prefix, "CPU prefix clears after two pre-submit API misses");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_prefix_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.PrefixUs, "time spent on CPU prefixes in us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_late_check, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.LateCheck, "opportunistic admissions after CPU prefix");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_late_hit, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.LateHit, "CE completions after CPU prefix");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_late_cut, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.LateCut, "late checks avoided for time or readiness");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_fallback_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.FallbackUs, "clear and readback us on CE skips");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce_reason, CTLFLAG_RD | CTLFLAG_LOCKED, &gCeBig.Reason, 0, "RM inspection or pilot result");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce_busy, CTLFLAG_RD | CTLFLAG_LOCKED, &gCeBusy, 0, "CE control in progress");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce_inspected, CTLFLAG_RD | CTLFLAG_LOCKED, &gCeBig.Inspected, 0, "inspection ready for one test");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_desc, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.Desc, "RM descriptor length in bytes");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_attempts, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.Attempts, "number of diagnostic and private attempts");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce_verified, CTLFLAG_RD | CTLFLAG_LOCKED, &gCeBig.Verified, 0, "private full readback passed");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_ok, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.OK, "CE trial ok");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_skip, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.Skip, "CE trial skip");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_fault, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeFault, "CE trial fault");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.Us, "CE trial us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_held, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeHeld, "CE trial held");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_probe_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.ProbeUs, "CE trial probe_us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce_checked, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeBig.Checked, "CE trial checked");
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_ce15_trial, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1, nvrmfb_ce_sysctl, "I", "0 cancel, 3 inspect only, 1 private validation, 2 enable verified size until sleep");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce15_last_skip, CTLFLAG_RD | CTLFLAG_LOCKED, &gCeSmall.LastSkip, 0, "last regular fallback reason, 0 local/transport");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_api, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.Api, "first refusal at RM API conditional acquire");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_device, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.Device, "first refusal at RM device conditional acquire");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_queue, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.Queue, "first refusal at CE queue check");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_extent, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.Extent, "first refusal at descriptor size or drift check");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_other, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.Other, "other first refusals including bridge or local validation");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_recheck, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.Recheck, "extra admission checks on unsubmitted grants");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_recovered, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.Recovered, "grants completed on second admission");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_prefix, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.Prefix, "CPU prefix clears after two pre-submit API misses");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_prefix_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.PrefixUs, "time spent on CPU prefixes in us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_late_check, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.LateCheck, "opportunistic admissions after CPU prefix");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_late_hit, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.LateHit, "CE completions after CPU prefix");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_late_cut, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.LateCut, "late checks avoided for time or readiness");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_fallback_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.FallbackUs, "clear and readback us on CE skips");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce15_reason, CTLFLAG_RD | CTLFLAG_LOCKED, &gCeSmall.Reason, 0, "RM inspection or pilot result");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce15_inspected, CTLFLAG_RD | CTLFLAG_LOCKED, &gCeSmall.Inspected, 0, "inspection ready for one test");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_desc, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.Desc, "RM descriptor length in bytes");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_attempts, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.Attempts, "number of diagnostic and private attempts");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce15_verified, CTLFLAG_RD | CTLFLAG_LOCKED, &gCeSmall.Verified, 0, "private full readback passed");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_ok, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.OK, "CE trial ok");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_skip, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.Skip, "CE trial skip");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.Us, "CE trial us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_probe_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.ProbeUs, "CE trial probe_us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_checked, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCeSmall.Checked, "CE trial checked");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_grants, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe15Grants, "successful exact 15794176 byte grants");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_clear_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe15ClearUs, "15 MiB class clear and readback us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_total_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe15TotalUs, "15 MiB class grant us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce15_gate_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe15GateUs, "15 MiB class display gate us");
+
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_ce7405568_trial, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 2, nvrmfb_ce_sysctl, "I", "0 cancel, 3 inspect only, 1 private validation, 2 enable verified size until sleep");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce7405568_last_skip, CTLFLAG_RD | CTLFLAG_LOCKED, &gCe74.LastSkip, 0, "last regular fallback reason, 0 local/transport");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_api, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.Api, "first refusal at RM API conditional acquire");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_device, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.Device, "first refusal at RM device conditional acquire");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_queue, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.Queue, "first refusal at CE queue check");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_extent, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.Extent, "first refusal at descriptor size or drift check");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_other, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.Other, "other first refusals including bridge or local validation");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_recheck, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.Recheck, "extra admission checks on unsubmitted grants");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_recovered, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.Recovered, "grants completed on second admission");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_prefix, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.Prefix, "CPU prefix clears after two pre-submit API misses");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_prefix_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.PrefixUs, "time spent on CPU prefixes in us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_late_check, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.LateCheck, "opportunistic admissions after CPU prefix");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_late_hit, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.LateHit, "CE completions after CPU prefix");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_late_cut, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.LateCut, "late checks avoided for time or readiness");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_fallback_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.FallbackUs, "clear and readback us on CE skips");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce7405568_reason, CTLFLAG_RD | CTLFLAG_LOCKED, &gCe74.Reason, 0, "RM inspection or pilot result");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce7405568_inspected, CTLFLAG_RD | CTLFLAG_LOCKED, &gCe74.Inspected, 0, "inspection ready for one test");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_desc, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.Desc, "RM descriptor length in bytes");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_attempts, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.Attempts, "number of diagnostic and private attempts");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce7405568_verified, CTLFLAG_RD | CTLFLAG_LOCKED, &gCe74.Verified, 0, "private full readback passed");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_ok, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.OK, "CE trial ok");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_skip, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.Skip, "CE trial skip");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.Us, "CE trial us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_probe_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.ProbeUs, "CE trial probe_us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_checked, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74.Checked, "CE trial checked");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_grants, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74Grants, "successful exact 7405568 byte grants");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_clear_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74ClearUs, "7405568 byte clear and readback us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_total_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74TotalUs, "7405568 byte grant us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7405568_gate_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe74GateUs, "7405568 byte display gate us");
+
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_ce7864320_trial, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 3, nvrmfb_ce_sysctl, "I", "0 cancel, 3 inspect only, 1 private validation, 2 enable verified size until sleep");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce7864320_last_skip, CTLFLAG_RD | CTLFLAG_LOCKED, &gCe78.LastSkip, 0, "last regular fallback reason, 0 local/transport");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_api, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.Api, "first refusal at RM API conditional acquire");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_device, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.Device, "first refusal at RM device conditional acquire");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_queue, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.Queue, "first refusal at CE queue check");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_extent, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.Extent, "first refusal at descriptor size or drift check");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_other, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.Other, "other first refusals including bridge or local validation");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_recheck, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.Recheck, "extra admission checks on unsubmitted grants");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_recovered, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.Recovered, "grants completed on second admission");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_prefix, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.Prefix, "CPU prefix clears after two pre-submit API misses");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_prefix_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.PrefixUs, "time spent on CPU prefixes in us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_late_check, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.LateCheck, "opportunistic admissions after CPU prefix");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_late_hit, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.LateHit, "CE completions after CPU prefix");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_late_cut, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.LateCut, "late checks avoided for time or readiness");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_fallback_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.FallbackUs, "clear and readback us on CE skips");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce7864320_reason, CTLFLAG_RD | CTLFLAG_LOCKED, &gCe78.Reason, 0, "RM inspection or pilot result");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce7864320_inspected, CTLFLAG_RD | CTLFLAG_LOCKED, &gCe78.Inspected, 0, "inspection ready for one test");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_desc, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.Desc, "RM descriptor length in bytes");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_attempts, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.Attempts, "number of diagnostic and private attempts");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce7864320_verified, CTLFLAG_RD | CTLFLAG_LOCKED, &gCe78.Verified, 0, "private full readback passed");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_ok, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.OK, "CE trial ok");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_skip, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.Skip, "CE trial skip");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.Us, "CE trial us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_probe_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.ProbeUs, "CE trial probe_us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_checked, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78.Checked, "CE trial checked");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_grants, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78Grants, "successful exact 7864320 byte grants");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_clear_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78ClearUs, "7864320 byte clear and readback us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_total_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78TotalUs, "7864320 byte grant us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce7864320_gate_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe78GateUs, "7864320 byte display gate us");
+
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_ce11730944_trial, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 4, nvrmfb_ce_sysctl, "I", "0 cancel, 3 inspect only, 1 private validation, 2 enable verified size until sleep");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce11730944_last_skip, CTLFLAG_RD | CTLFLAG_LOCKED, &gCe117.LastSkip, 0, "last regular fallback reason, 0 local/transport");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_api, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.Api, "first refusal at RM API conditional acquire");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_device, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.Device, "first refusal at RM device conditional acquire");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_queue, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.Queue, "first refusal at CE queue check");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_extent, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.Extent, "first refusal at descriptor size or drift check");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_other, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.Other, "other first refusals including bridge or local validation");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_recheck, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.Recheck, "extra admission checks on unsubmitted grants");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_recovered, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.Recovered, "grants completed on second admission");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_prefix, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.Prefix, "CPU prefix clears after two pre-submit API misses");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_prefix_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.PrefixUs, "time spent on CPU prefixes in us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_late_check, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.LateCheck, "opportunistic admissions after CPU prefix");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_late_hit, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.LateHit, "CE completions after CPU prefix");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_late_cut, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.LateCut, "late checks avoided for time or readiness");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_fallback_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.FallbackUs, "clear and readback us on CE skips");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce11730944_reason, CTLFLAG_RD | CTLFLAG_LOCKED, &gCe117.Reason, 0, "RM inspection or pilot result");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce11730944_inspected, CTLFLAG_RD | CTLFLAG_LOCKED, &gCe117.Inspected, 0, "inspection ready for one test");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_desc, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.Desc, "RM descriptor length in bytes");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_attempts, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.Attempts, "number of diagnostic and private attempts");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce11730944_verified, CTLFLAG_RD | CTLFLAG_LOCKED, &gCe117.Verified, 0, "private full readback passed");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_ok, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.OK, "CE trial ok");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_skip, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.Skip, "CE trial skip");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.Us, "CE trial us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_probe_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.ProbeUs, "CE trial probe_us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_checked, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117.Checked, "CE trial checked");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_grants, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117Grants, "successful exact 11730944 byte grants");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_clear_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117ClearUs, "11730944 byte clear and readback us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_total_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117TotalUs, "11730944 byte grant us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce11730944_gate_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe117GateUs, "11730944 byte display gate us");
+
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_ce28508160_trial, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 5, nvrmfb_ce_sysctl, "I", "0 cancel, 3 inspect only, 1 private validation, 2 enable verified size until sleep");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce28508160_last_skip, CTLFLAG_RD | CTLFLAG_LOCKED, &gCe285.LastSkip, 0, "last regular fallback reason, 0 local/transport");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_api, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.Api, "first refusal at RM API conditional acquire");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_device, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.Device, "first refusal at RM device conditional acquire");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_queue, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.Queue, "first refusal at CE queue check");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_extent, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.Extent, "first refusal at descriptor size or drift check");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_other, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.Other, "other first refusals including bridge or local validation");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_recheck, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.Recheck, "extra admission checks on unsubmitted grants");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_recovered, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.Recovered, "grants completed on second admission");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_prefix, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.Prefix, "CPU prefix clears after two pre-submit API misses");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_prefix_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.PrefixUs, "time spent on CPU prefixes in us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_late_check, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.LateCheck, "opportunistic admissions after CPU prefix");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_late_hit, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.LateHit, "CE completions after CPU prefix");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_late_cut, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.LateCut, "late checks avoided for time or readiness");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_fallback_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.FallbackUs, "clear and readback us on CE skips");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce28508160_reason, CTLFLAG_RD | CTLFLAG_LOCKED, &gCe285.Reason, 0, "RM inspection or pilot result");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce28508160_inspected, CTLFLAG_RD | CTLFLAG_LOCKED, &gCe285.Inspected, 0, "inspection ready for one test");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_desc, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.Desc, "RM descriptor length in bytes");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_attempts, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.Attempts, "number of diagnostic and private attempts");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_ce28508160_verified, CTLFLAG_RD | CTLFLAG_LOCKED, &gCe285.Verified, 0, "private full readback passed");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_ok, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.OK, "CE trial ok");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_skip, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.Skip, "CE trial skip");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.Us, "CE trial us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_probe_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.ProbeUs, "CE trial probe_us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_checked, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285.Checked, "CE trial checked");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_grants, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285Grants, "successful exact 28508160 byte grants");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_clear_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285ClearUs, "28508160 byte clear and readback us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_total_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285TotalUs, "28508160 byte grant us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_ce28508160_gate_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCe285GateUs, "28508160 byte display gate us");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_grants,        CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntGrant,        "vramGrant successes");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_grant_bytes,   CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntGrantBytes,   "bytes granted");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_releases,      CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntRelease,      "vramRelease calls");
@@ -5039,6 +5596,187 @@ SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_color_vibrance, CTLTYPE_INT | CTLFLAG_RW | 
 static void nvrmfbInstallSysctl(void)
 {
     if (gFbSysctl) return; gFbSysctl = true;
+    // CE8.1: register every CE8 slot once, alongside the two existing slots.
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_trial);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_last_skip);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_api);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_device);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_queue);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_extent);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_other);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_recheck);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_recovered);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_prefix);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_prefix_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_late_check);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_late_hit);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_late_cut);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_fallback_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_reason);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_inspected);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_desc);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_attempts);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_verified);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_ok);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_skip);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_probe_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_checked);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_grants);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_clear_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_total_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7405568_gate_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_trial);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_last_skip);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_api);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_device);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_queue);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_extent);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_other);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_recheck);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_recovered);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_prefix);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_prefix_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_late_check);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_late_hit);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_late_cut);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_fallback_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_reason);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_inspected);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_desc);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_attempts);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_verified);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_ok);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_skip);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_probe_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_checked);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_grants);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_clear_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_total_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce7864320_gate_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_trial);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_last_skip);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_api);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_device);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_queue);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_extent);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_other);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_recheck);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_recovered);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_prefix);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_prefix_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_late_check);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_late_hit);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_late_cut);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_fallback_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_reason);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_inspected);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_desc);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_attempts);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_verified);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_ok);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_skip);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_probe_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_checked);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_grants);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_clear_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_total_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce11730944_gate_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_trial);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_last_skip);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_api);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_device);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_queue);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_extent);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_other);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_recheck);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_recovered);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_prefix);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_prefix_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_late_check);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_late_hit);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_late_cut);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_fallback_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_reason);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_inspected);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_desc);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_attempts);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_verified);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_ok);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_skip);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_probe_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_checked);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_grants);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_clear_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_total_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce28508160_gate_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_trial);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_last_skip);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_api);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_device);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_queue);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_extent);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_other);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_recheck);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_recovered);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_prefix);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_prefix_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_late_check);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_late_hit);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_late_cut);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_fallback_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_reason);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_inspected);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_desc);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_attempts);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_verified);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_ok);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_skip);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_probe_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_checked);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_grants);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_clear_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_total_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce15_gate_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_last_skip);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_api);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_device);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_queue);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_extent);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_other);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_recheck);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_recovered);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_prefix);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_prefix_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_late_check);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_late_hit);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_late_cut);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_fallback_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_reason);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_busy);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_inspected);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_desc);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_attempts);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_trial);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_verified);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_ok);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_skip);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_fault);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_held);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_probe_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_ce_checked);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_large_n);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_large_bytes);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_large_gate_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_large_alloc_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_large_map_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_large_clear_us);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_large_total_us);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_grants);   sysctl_register_oid(&sysctl__debug_nvrmfb_vram_grant_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_releases); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_release_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_budget); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_frag);
@@ -5058,7 +5796,9 @@ static void nvrmfbInstallSysctl(void)
 
 bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
 {
+    const uint64_t entered = mach_absolute_time();
     NVRMDisplayGate gate; if (!gate.valid()) return false;
+    const uint64_t acquired = mach_absolute_time();
     nvrmfbInstallSysctl();
     r->phys = 0; r->kva = nullptr; r->handle = nullptr; r->actualSize = 0; r->mappedTotal = 0;
     if (!fKms || !fDev) { FBLOG("nvAllocVram: no NVKMS device yet"); return false; }
@@ -5093,6 +5833,8 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         return false;
     }
 
+    const bool large = want >= (16ull << 20);
+    uint64_t allocTicks = 0, mapTicks = 0;
     struct NvKmsKapiMemory *mem = nullptr; void *kva = nullptr; NvU64 phys = 0;
 
     for (int attempt = 0; attempt < 8 && !mem; attempt++) {
@@ -5103,13 +5845,16 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         mp.size   = want;
         mp.useVideoMemory = NV_TRUE;
         mp.compressible   = &compressible;
+        const uint64_t allocStart = large ? mach_absolute_time() : 0;
         struct NvKmsKapiMemory *m = fKms->allocateMemory(fDev, &mp);
+        if (large) allocTicks += mach_absolute_time() - allocStart;
         // Both failures print what the budget counted at that moment: the real BAR1 limit of a 256 MB window is
         // somewhere under the budget, and only these lines can show where.
         if (!m) { FBLOG("nvAllocVram(%llu): allocateMemory failed (mapped %lld + parked %lld of %lld budget, BAR1 %llu)",
                         (unsigned long long)want, (long long)gVramMappedBytes, (long long)gVramParkedBytes, (long long)budget,
                         (unsigned long long)fBarLen); break; }
         void *k = nullptr;
+        const uint64_t mapStart = large ? mach_absolute_time() : 0;
         if (!fKms->mapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &k) || !k) {
             // Bytes under the budget but no hole big enough is fragmentation, not a full window: say which, with the
             // largest hole of the ranges this driver was given (RM's own mappings are not in the table).
@@ -5122,6 +5867,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                   hole < want ? "FRAGMENTED (free bytes exist, no hole fits)" : "a hole fits, so RM's own mappings hold the rest");
             fKms->freeMemory(fDev, m); break;
         }
+        if (large) mapTicks += mach_absolute_time() - mapStart;
         NvU64 p = fPhysForVa ? fPhysForVa(k) : 0;
         bool onScanout = p && fPhys  && fSize     && p < (fPhys + fSize)         && (p + want) > fPhys;
         bool onConsole = p && fConsPhys && fConsSize && p < (fConsPhys + fConsSize) && (p + want) > fConsPhys;
@@ -5204,12 +5950,72 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         return false;
     }
 
-    nvu_zero_wide(kva, (size_t)want);
+    const bool timed15=want==NVRM_CE15_BYTES;
+    const bool timedGrant=large || nvrmCeLogicalOK(want);
+    const uint64_t clearStart = timedGrant ? mach_absolute_time() : 0;
+    NVRMCeState &st=ceState(want);
+    int resultCe=CE_NOT_STARTED;
+    bool ceFallback=false;
+    size_t cpuDone=0;
+    if (ceLoad(&st.Enabled)==2 && ceAllowed(ceGrantReady(),want)) {
+        const int epoch=ceLoad(&gCeEpoch);
+        unsigned miss=0;
+        resultCe=ceTrialGrant(ceOwner(this),fDev,mem,kva,want,false,&miss);
+        if (resultCe==CE_NOT_STARTED) {
+            ceRecordFirstMiss(st,miss);
+            if (ceMayRecheck(miss,epoch,clearStart) &&
+                ceAllowed(ceGrantReady(),want) && ceLoad(&gCeEpoch)==epoch) {
+                const bool firstApiBusy=(miss==7);
+                OSAddAtomic64(1,&st.Recheck);
+                resultCe=ceTrialGrant(ceOwner(this),fDev,mem,kva,want,false,&miss);
+                if (resultCe==CE_COMPLETE) OSAddAtomic64(1,&st.Recovered);
+                if (resultCe==CE_NOT_STARTED && firstApiBusy && miss==7 &&
+                    ceAllowed(ceGrantReady(),want) && ceLoad(&gCeEpoch)==epoch &&
+                    ceWithinWindow(clearStart,128000)) {
+                    // Make progress on CPU fallback; never spin or sleep for the lock.
+                    OSAddAtomic64(1,&st.Prefix);
+                    const uint64_t prefixStart=mach_absolute_time();
+                    nvu_zero_wide(kva,kCePrefixBytes);
+                    __asm__ __volatile__("mfence" ::: "memory");
+                    nvrmLargeAddUs(&st.PrefixUs,mach_absolute_time()-prefixStart);
+                    cpuDone=kCePrefixBytes;
+                    if (ceAllowed(ceGrantReady(),want) && ceLoad(&gCeEpoch)==epoch &&
+                        ceWithinWindow(clearStart,6000000)) {
+                        OSAddAtomic64(1,&st.LateCheck);
+                        resultCe=ceTrialGrant(ceOwner(this),fDev,mem,kva,want,false,&miss);
+                        if (resultCe==CE_COMPLETE) OSAddAtomic64(1,&st.LateHit);
+                        if (resultCe==CE_NOT_STARTED) {
+                            if (miss==7 || miss==8)
+                                ((volatile NvU64 *)kva)[0]=0;
+                            else
+                                cpuDone=0;
+                        }
+                    } else {
+                        OSAddAtomic64(1,&st.LateCut);
+                    }
+                }
+            }
+            if (resultCe==CE_NOT_STARTED) {
+                ceSet(&st.LastSkip,(int)miss);
+                ceFallback=true;
+            }
+        }
+        if (resultCe==CE_UNCERTAIN) {
+            ceHold(mem,kva,want);
+            return false;
+        }
+        OSAddAtomic64(1,resultCe==CE_COMPLETE ? &st.OK : &st.Skip);
+    }
+    if (resultCe!=CE_COMPLETE)
+        nvu_zero_wide((unsigned char *)kva+cpuDone,(size_t)want-cpuDone);
     volatile NvU64 *q = (volatile NvU64 *)kva;
     q[0] = 0x5A5AA5A5C0FFEE01ull;
     NvU64 back = q[0];
     q[0] = 0;
+    const uint64_t clearTicks = timedGrant ? mach_absolute_time() - clearStart : 0;
+    if (ceFallback) nvrmLargeAddUs(&st.FallbackUs,clearTicks);
     if (back != 0x5A5AA5A5C0FFEE01ull) {
+        if (resultCe==CE_COMPLETE) ceFail();
         FBLOG("nvAllocVram(%llu): kva %s phys <phys> WROTE 0x5A5AA5A5C0FFEE01 AND READ 0x%llx — "
               "the aperture is not live; refusing to hand this out",
               (unsigned long long)want, kva ? "set" : "null", (unsigned long long)back);
@@ -5231,6 +6037,46 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     r->mappedTotal = (unsigned long long)(before + (SInt64)want);
     fVramGrants++;
     OSAddAtomic64(1, &gCntGrant); OSAddAtomic64((SInt64)want, &gCntGrantBytes);
+    if (timed15) {
+        nvrmLargeAddUs(&gCe15GateUs,acquired-entered);
+        nvrmLargeAddUs(&gCe15ClearUs,clearTicks);
+        nvrmLargeAddUs(&gCe15TotalUs,mach_absolute_time()-entered);
+        OSAddAtomic64(1,&gCe15Grants);
+    }
+    if (want==NVRM_CE74_BYTES) {
+        nvrmLargeAddUs(&gCe74GateUs,acquired-entered);
+        nvrmLargeAddUs(&gCe74ClearUs,clearTicks);
+        nvrmLargeAddUs(&gCe74TotalUs,mach_absolute_time()-entered);
+        OSAddAtomic64(1,&gCe74Grants);
+    }
+    if (want==NVRM_CE78_BYTES) {
+        nvrmLargeAddUs(&gCe78GateUs,acquired-entered);
+        nvrmLargeAddUs(&gCe78ClearUs,clearTicks);
+        nvrmLargeAddUs(&gCe78TotalUs,mach_absolute_time()-entered);
+        OSAddAtomic64(1,&gCe78Grants);
+    }
+    if (want==NVRM_CE117_BYTES) {
+        nvrmLargeAddUs(&gCe117GateUs,acquired-entered);
+        nvrmLargeAddUs(&gCe117ClearUs,clearTicks);
+        nvrmLargeAddUs(&gCe117TotalUs,mach_absolute_time()-entered);
+        OSAddAtomic64(1,&gCe117Grants);
+    }
+    if (want==NVRM_CE285_BYTES) {
+        nvrmLargeAddUs(&gCe285GateUs,acquired-entered);
+        nvrmLargeAddUs(&gCe285ClearUs,clearTicks);
+        nvrmLargeAddUs(&gCe285TotalUs,mach_absolute_time()-entered);
+        OSAddAtomic64(1,&gCe285Grants);
+    }
+    if (large) {
+        const uint64_t elapsed = mach_absolute_time() - entered;
+        nvrmLargeAddUs(&gLargeGate, acquired - entered);
+        nvrmLargeAddUs(&gLargeAlloc, allocTicks);
+        nvrmLargeAddUs(&gLargeMap, mapTicks);
+        nvrmLargeAddUs(&gLargeClear, clearTicks);
+        nvrmLargeAddUs(&gLargeTotal, elapsed);
+        OSAddAtomic64((SInt64)want, &gLargeBytes);
+        OSAddAtomic64(1, &gLargeN);
+    }
     if (fVramGrantLogged < 16) { fVramGrantLogged++;
         FBLOGV("nvAllocVram #%u: %llu bytes REAL VRAM — kva %s phys <phys>  [BAR1 %llu / %llu]",
               fVramGrants, (unsigned long long)want, kva ? "set" : "null",
@@ -5260,6 +6106,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
     bool isAlloc = functionName && functionName->isEqualTo(NVRM_VRAM_FN_ALLOC);
     bool isFree  = functionName && functionName->isEqualTo(NVRM_VRAM_FN_FREE);
     if (functionName && functionName->isEqualTo("NVRMGpuPower")) {   // from NVRM: 0 standby, 1 resumed, 2 lost
+        ceDisable();
         const uintptr_t st = (uintptr_t)param1;
         if (st == 0) {
             if (fModeSet && fSurf) fHeadSlept = true;   // nvKmsSuspend shuts every head down
@@ -5786,6 +6633,7 @@ IOReturn NVRMNVDAFramebuffer::setPowerState(unsigned long ordinal, IOService *de
         else handleEvent(kIOFBNotifyDidPowerOn);
     } else {
         handleEvent(kIOFBNotifyWillPowerOff);
+        ceDisable();
         fPowerOn = false;
         fWakeRetries = 0;   // each sleep gets its own wake retries
         (void)setHeadPower(false);

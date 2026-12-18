@@ -20,11 +20,103 @@
 #include <mem_mgr/mem.h>
 #include "kernel/gpu/mem_mgr/mem_mgr.h"
 #include "kernel/gpu/mem_mgr/ce_utils.h"
+#include "kernel/gpu/mem_mgr/channel_utils.h"
 #include "ctrl/ctrl0050.h"
 #include "rmapi/rs_utils.h"
 #include "resserv/rs_server.h"
 #include "resserv/rs_client.h"
 #pragma clang diagnostic pop
+
+#include "nvrm_ce_trial.h"
+// No new engine initialization or blocking lock acquisition inside the display gate.
+// Once the engine has been called, an error does not prove that no write is pending.
+static unsigned int nvrmTrialLocked(OBJGPU *gpu, NvU32 client, NvU32 handle, struct NVRMClearTrial *q)
+{
+    const NvU64 size=q->bytes;
+    MemoryManager *mm = GPU_GET_MEMORY_MANAGER(gpu);
+    RsClient *owner = NULL;
+    Memory *mem = NULL;
+    q->reason=10;
+    if (!mm || !mm->pCeUtils) return CE_NOT_STARTED;
+    q->reason=11;
+    if (ceutilsIsSubmissionPaused(mm->pCeUtils)) return CE_NOT_STARTED;
+    q->reason=12;
+    if (serverGetClientUnderLock(&g_resServ,client,&owner)!=NV_OK || !owner) return CE_NOT_STARTED;
+    q->reason=13;
+    if (memGetByHandle(owner,handle,&mem)!=NV_OK || !mem || !mem->pMemDesc) return CE_NOT_STARTED;
+    MEMORY_DESCRIPTOR *md = mem->pMemDesc;
+    q->reason=14;
+    if (md->pGpu!=gpu || memdescGetAddressSpace(md)!=ADDR_FBMEM) return CE_NOT_STARTED;
+    q->reason=15;
+    q->descriptorBytes=memdescGetSize(md);
+    if (!nvrmCeExtentOK(size,q->descriptorBytes)) return CE_NOT_STARTED;
+    // Inspect and use the same allocation class. Never submit on size drift.
+    q->reason=25;
+    if (!q->inspectOnly && q->expectedDescriptorBytes!=q->descriptorBytes)
+        return CE_NOT_STARTED;
+    CeUtils *ce = mm->pCeUtils;
+    OBJCHANNEL *ch = ce->pChannel;
+    q->reason=16;
+    if (!ch || ch->pGpu!=gpu || ch->channelNumGpFifioEntries<2) return CE_NOT_STARTED;
+    q->reason=17;
+    if (!memdescGetContiguity(md, FORCE_VMMU_TRANSLATION(md, AT_GPU))) return CE_NOT_STARTED;
+    const NvU64 prior=ce->lastSubmittedPayload;
+    q->reason=18;
+    if (prior==~(NvU64)0 || !(NvU32)(prior+1)) return CE_NOT_STARTED;
+    q->reason=19;
+    if (ceutilsUpdateProgress(ce)!=prior) return CE_NOT_STARTED;
+    const NvU32 next=(ch->lastSubmittedEntry+1) % ch->channelNumGpFifioEntries;
+    q->reason=20;
+    if (READ_CHANNEL_PB_SEMA(ch)==next) return CE_NOT_STARTED;
+    // A diagnostic request always exits here, without submitting a command.
+    q->reason=21;
+    if (q->inspectOnly) return CE_NOT_STARTED;
+    q->reason=22;
+    CEUTILS_MEMSET_PARAMS params = {0};
+    params.pMemDesc = md;
+    params.length = size;  // exactly the KMS range, never descriptorBytes
+    params.pattern = 0;
+    params.offset = 0;
+    params.flags = NV0050_CTRL_MEMSET_FLAGS_ASYNC;
+    const NvU64 startNs = osGetMonotonicTimeNs();
+    if (ceutilsMemset(ce,&params)!=NV_OK || params.submittedWorkId!=prior+1 ||
+        ce->lastSubmittedPayload!=params.submittedWorkId) return CE_UNCERTAIN;
+    q->reason=23;
+    // Exact completion only. A failed semaphore read may return zero. Reject
+    // rollover to zero above and never infer completion from a greater value.
+    for (unsigned int i=0; i<2000; ++i) {
+        if (ceutilsUpdateProgress(ce)==params.submittedWorkId) { q->reason=24; return CE_COMPLETE; }
+        if (osGetMonotonicTimeNs()-startNs>=8000000ull) break;
+        osDelayUs(5);
+    }
+    return CE_UNCERTAIN;
+}
+unsigned int nvrmTrialZero(nv_state_t *, NvU32, NvU32, struct NVRMClearTrial *);
+unsigned int nvrmTrialZero(nv_state_t *nv, NvU32 client, NvU32 handle, struct NVRMClearTrial *q)
+{
+    THREAD_STATE_NODE thread;
+    nvidia_stack_t *sp = NULL;
+    void *fp;
+    unsigned int outcome=CE_NOT_STARTED;
+    OBJGPU *gpu=NV_GET_NV_PRIV_PGPU(nv);
+    q->reason=6;
+    if (!gpu || !client || !handle || !nvrmCeLogicalOK(q->bytes)) return outcome;
+    NV_ENTER_RM_RUNTIME(sp, fp);
+    threadStateInit(&thread, THREAD_STATE_FLAGS_NONE);
+    q->reason=7;
+    if (rmapiLockAcquire(API_LOCK_FLAGS_COND_ACQUIRE, RM_LOCK_MODULES_OSAPI)==NV_OK) {
+        q->reason=8;
+        if (rmDeviceGpuLocksAcquire(gpu,GPU_LOCK_FLAGS_COND_ACQUIRE,RM_LOCK_MODULES_OSAPI)==NV_OK) {
+            outcome=nvrmTrialLocked(gpu,client,handle,q);
+            rmDeviceGpuLocksRelease(gpu,GPUS_LOCK_FLAGS_NONE,NULL);
+        }
+        rmapiLockRelease();
+    }
+    threadStateFree(&thread,THREAD_STATE_FLAGS_NONE);
+    NV_EXIT_RM_RUNTIME(sp,fp);
+    return outcome;
+}
+
 
 NV_STATUS nvrm_ce_copy_to_pages(nv_state_t *nv, NvU32 hClient, NvU32 hMemory, const NvU64 *pages, NvU64 pageCount,
                                 NvU64 length, NvU64 *pUsec);

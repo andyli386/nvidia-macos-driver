@@ -19,6 +19,14 @@ unsigned int nvrm_kapi_mem_handle(const void *mem)
     return m ? (unsigned int)m->hRmHandle : 0u;
 }
 
+// Validate the KMS mapping extent independently of the RM descriptor size.
+unsigned int nvrm_ce_kapi_handle(const void *mem, unsigned long long logical)
+{
+    const struct NvKmsKapiMemory *m = (const struct NvKmsKapiMemory *)mem;
+    if (!m || m->size != logical || !m->isVidmem || !m->isContiguous) return 0;
+    return (unsigned int)m->hRmHandle;
+}
+
 int nvrm_kapi_dev_handles(const void *dev, unsigned int *hClient,
                           unsigned int *hDevice, unsigned int *hSubDevice)
 {

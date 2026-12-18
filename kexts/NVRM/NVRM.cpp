@@ -49,6 +49,10 @@ static bool nvrm_kernel_supported(void) { return version_major == 24 || version_
 #include "nvrm_surfshare_abi.h"
 extern "C" int nvrm_surfshare_rm(struct NVRMSurfShareRm *);
 extern "C" int nvrm_surfshare_pageoff(struct NVRMSurfPageoff *, void *nv);
+#include "nvrm_ce_trial.h"
+extern "C" unsigned int nvrmTrialZero(void *, unsigned int, unsigned int, NVRMClearTrial *);
+extern "C" unsigned int nvrm_ce_kapi_handle(const void *, unsigned long long);
+extern "C" int nvrm_kapi_dev_handles(const void *, unsigned int *, unsigned int *, unsigned int *);
 extern "C" task_t current_task(void);
 extern "C" int nvrm_gpuva_alloc(struct NVRMGpuVaRequest *);
 extern "C" int nvrm_gpuva_map(struct NVRMGpuVaRequest *);
@@ -2638,6 +2642,24 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
         IOLockUnlock(fUtilizationLock);
         nv_xnu_pm_exit(counted);
         return ok ? kIOReturnSuccess : (ready ? kIOReturnIOError : kIOReturnNotReady);
+    }
+    if (fn && fn->isEqualTo(NVRM_CE_FN)) {
+        NVRMClearTrial *q=static_cast<NVRMClearTrial *>(p1);
+        if (!q || !q->device || !q->allocation || !nvrmCeLogicalOK(q->bytes) ||
+            q->outcome!=CE_NOT_STARTED || q->inspectOnly>1) return kIOReturnBadArgument;
+        q->reason=3;
+        int counted=0;
+        if (!nv_xnu_pm_try_enter(&counted)) return kIOReturnNotReady;
+        q->reason=4;
+        unsigned int c=0,d=0,s=0;
+        if (!isInactive() && fAdapter && fPassDone>=2 && OSAddAtomic(0,&fGpuPm)==kGpuPmRunning &&
+            nvrm_kapi_dev_handles(q->device,&c,&d,&s) && c) {
+            unsigned int m=nvrm_ce_kapi_handle(q->allocation,q->bytes);
+            q->reason=5;
+            if (m) q->outcome=nvrmTrialZero(&fNv,c,m,q);
+        }
+        nv_xnu_pm_exit(counted);
+        return kIOReturnSuccess;
     }
     if (fn && fn->isEqualTo("NVRMBootRaster")) {
         uint32_t *o4 = (uint32_t *)p1; if (!o4) return kIOReturnBadArgument;
